@@ -1,6 +1,7 @@
 // Journalled storage in the last two 128 KB sectors of internal flash
 // (0x081C0000-0x081FFFFF). Each save appends a record; the newest valid one
-// wins, so losing power during a save keeps the previous state.
+// wins, so losing power during a save keeps the previous state. The extra keys
+// have the sector before those (0x081A0000) and are written only when created.
 #pragma once
 #ifdef ARDUINO
 #include <Arduino.h>
@@ -14,6 +15,8 @@ public:
 
     bool load(hsm::CardState &state) override;
     bool save(const hsm::CardState &state) override;
+    bool loadExtra(hsm::ExtraKeys &keys) override;
+    bool saveExtra(const hsm::ExtraKeys &keys) override;
     bool wipe() override;
 
 private:
@@ -24,8 +27,17 @@ private:
         uint32_t crc; // over sequence and state
         hsm::CardState state;
     };
+    struct ExtraRecord {
+        uint32_t magic;
+        uint32_t version;
+        uint32_t reserved;
+        uint32_t crc; // over keys
+        hsm::ExtraKeys keys;
+    };
     static constexpr uint32_t kSectorSize = 128 * 1024;
     static constexpr uint32_t kBase = 0x081C0000;
+    static constexpr uint32_t kExtraBase = kBase - kSectorSize;
+    static constexpr uint32_t kExtraSize = (sizeof(ExtraRecord) + 31) & ~31u;
     static constexpr uint32_t kSlotSize = (sizeof(Record) + 31) & ~31u; // flash word: 32 bytes
     static constexpr uint32_t kSlotsPerSector = kSectorSize / kSlotSize;
 
@@ -46,8 +58,12 @@ private:
         uint8_t _raw[kSlotSize] __attribute__((aligned(32)));
     };
     uint8_t _check[kSlotSize] __attribute__((aligned(32)));
+    union {
+        ExtraRecord _extra;
+        uint8_t _extraRaw[kExtraSize] __attribute__((aligned(32)));
+    };
 
 public:
-    FlashStore() : _raw() {}
+    FlashStore() : _raw(), _extraRaw() {}
 };
 #endif

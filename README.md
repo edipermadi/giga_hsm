@@ -12,26 +12,36 @@ Every use of a private key must be approved by touch on the Giga Display Shield.
 
 ## What the card holds
 
-Three P-256 keys, generated on the board at first boot, each with a self-signed certificate:
+Six keys, generated on the board at first boot, each with a self-signed certificate:
 
-| PKCS#11 ID | PIV slot | Use | PIN |
-|---|---|---|---|
-| 01 | 9A | ECDSA signing (login, SSH, TLS) | once per session |
-| 02 | 9C | ECDSA signing | for every signature |
-| 03 | 9D | ECDH | once per session |
+| PKCS#11 ID | PIV slot | Key | Use | PIN |
+|---|---|---|---|---|
+| 01 | 9A | P-256 | ECDSA signing (login, SSH, TLS) | once per session |
+| 02 | 9C | P-256 | ECDSA signing | for every signature |
+| 03 | 9D | P-256 | ECDH | once per session |
+| 05 | 82 | P-384 | ECDSA signing | once per session |
+| 06 | 83 | RSA-2048 | signing (PKCS#1 v1.5, PSS) and decryption | once per session |
+| 07 | 84 | P-384 | ECDH | once per session |
+
+OpenSC labels keys 05 to 07 "Retired KEY MAN", because PIV has no other spare slots. They
+work like the rest. Boards with firmware from before these keys existed create them at the
+first start after the upgrade, and keep their old keys and PIN.
 
 The default PIN is `123456` and the default PUK is `12345678`. **Change both.** Three wrong
 attempts block either one.
 
-Not supported: RSA, importing keys or certificates, and generating keys from the PC.
+Not supported: importing keys or certificates, and generating keys from the PC.
 
 ## Touch approval
 
-Each signature or ECDH operation shows the key and the first 8 bytes of the digest (or of the
+Each private-key operation shows the key and the first 8 bytes of the digest (or of the
 peer's public key), and waits for **Approve** or **Deny**. Without an answer it is denied
 after 30 seconds. One tap covers one operation. Some programs, `pkcs11-tool` among them,
 repeat a refused request once, so the prompt can come back after you deny it. Without a
 working display the certificates can still be read, but private keys cannot be used.
+
+RSA decryption and RSA-PSS signatures look the same to the card, so for those the prompt says
+"Decrypt or sign" and shows the start of the raw input instead of a digest.
 
 The display shows a digest, not the document, so it proves that someone was present, not
 what was signed. PIN changes and reading certificates do not ask.
@@ -60,13 +70,14 @@ Use `build.sh`, not the IDE's build button: it selects the project's own LVGL se
 Use the port shown by `arduino-cli board list`. If the upload cannot find the board,
 double-press RST to start the bootloader. Uploading new firmware keeps the keys.
 
-The keys live in `0x081C0000`-`0x081FFFFF`. Keep the default flash split (2MB M7), because
+The keys live in `0x081A0000`-`0x081FFFFF`. Keep the default flash split (2MB M7), because
 an M4 sketch would overwrite them.
 
 ## Use
 
     pkcs11-tool -L -O                                               # list token and keys
     pkcs11-tool -l -s -m ECDSA --id 01 -i digest.bin -o sig.bin     # sign a SHA-256 digest
+    pkcs11-tool -l -s -m SHA256-RSA-PKCS --id 06 -i file -o sig.bin # sign a file with RSA
     pkcs11-tool -l --change-pin
     pkcs15-tool --change-pin --auth-id 02                           # change the PUK (digits only)
     pkcs15-tool --unblock-pin --auth-id 01                          # set a new PIN with the PUK

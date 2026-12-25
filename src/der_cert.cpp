@@ -51,6 +51,17 @@ const uint8_t kSigAlg[] = {0x30, 0x0A, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D,
 // AlgorithmIdentifier: id-ecPublicKey, prime256v1
 const uint8_t kKeyAlg[] = {0x30, 0x13, 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01,
                            0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07};
+// AlgorithmIdentifier: id-ecPublicKey, secp384r1
+const uint8_t kKeyAlg384[] = {0x30, 0x10, 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D,
+                              0x02, 0x01, 0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x22};
+// AlgorithmIdentifiers: rsaEncryption and sha256WithRSAEncryption
+const uint8_t kKeyAlgRsa[] = {0x30, 0x0D, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86,
+                              0xF7, 0x0D, 0x01, 0x01, 0x01, 0x05, 0x00};
+const uint8_t kSigAlgRsa[] = {0x30, 0x0D, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86,
+                              0xF7, 0x0D, 0x01, 0x01, 0x0B, 0x05, 0x00};
+// DigestInfo header for SHA-256 in PKCS#1 v1.5 signatures
+const uint8_t kSha256Info[] = {0x30, 0x31, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
+                               0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20};
 const uint8_t kOidCommonName[] = {0x06, 0x03, 0x55, 0x04, 0x03};
 const uint8_t kOidKeyUsage[] = {0x06, 0x03, 0x55, 0x1D, 0x0F};
 // The board has no trusted clock: fixed start, and RFC 5280's "no expiry" end.
@@ -67,11 +78,55 @@ void writeName(DerWriter &w, const char *cn) {
     w.wrap(0x30, m);
 }
 
+void writePublicKey(DerWriter &w, Algorithm alg, const uint8_t *pub) {
+    const size_t m = w.mark();
+    if (alg == Algorithm::Rsa2048) {
+        const uint8_t exponent[] = {0x02, 0x03, 0x01, 0x00, 0x01};
+        w.raw(exponent, sizeof(exponent));
+        const size_t n = w.mark();
+        w.raw(pub, kRsaLen);
+        w.byte(0x00); // the top bit is always set
+        w.wrap(0x02, n);
+        w.wrap(0x30, m);
+    } else {
+        w.raw(pub, alg == Algorithm::P256 ? kPubLen : kPub384Len);
+    }
+    w.byte(0x00);
+    w.wrap(0x03, m);
+    if (alg == Algorithm::Rsa2048) w.raw(kKeyAlgRsa, sizeof(kKeyAlgRsa));
+    if (alg == Algorithm::P256) w.raw(kKeyAlg, sizeof(kKeyAlg));
+    if (alg == Algorithm::P384) w.raw(kKeyAlg384, sizeof(kKeyAlg384));
+    w.wrap(0x30, m);
+}
+
+void writeSigAlg(DerWriter &w, Algorithm alg) {
+    if (alg == Algorithm::Rsa2048) {
+        w.raw(kSigAlgRsa, sizeof(kSigAlgRsa));
+    } else {
+        w.raw(kSigAlg, sizeof(kSigAlg));
+    }
+}
+
+bool signDigest(Crypto &crypto, Algorithm alg, const uint8_t *priv, const uint8_t *pub,
+                const uint8_t digest[32], uint8_t *sig, size_t *sigLen) {
+    if (alg != Algorithm::Rsa2048) return crypto.sign(alg, priv, digest, 32, sig, sigLen);
+    uint8_t em[kRsaLen];
+    memset(em, 0xFF, sizeof(em));
+    em[0] = 0x00;
+    em[1] = 0x01;
+    uint8_t *t = em + sizeof(em) - 32 - sizeof(kSha256Info);
+    t[-1] = 0x00;
+    memcpy(t, kSha256Info, sizeof(kSha256Info));
+    memcpy(t + sizeof(kSha256Info), digest, 32);
+    *sigLen = kRsaLen;
+    return crypto.rsaPrivate(priv, pub, em, sig);
+}
+
 } // namespace
 
-size_t buildSelfSignedCert(Crypto &crypto, const uint8_t priv[kPrivLen], const uint8_t pub[kPubLen],
+size_t buildSelfSignedCert(Crypto &crypto, Algorithm alg, const uint8_t *priv, const uint8_t *pub,
                            const char *commonName, KeyUsage usage, uint8_t *out, size_t outCap) {
-    uint8_t tbsBuf[400];
+    uint8_t tbsBuf[600];
     DerWriter tbs(tbsBuf, sizeof(tbsBuf));
     const size_t all = tbs.mark();
 
@@ -87,17 +142,10 @@ size_t buildSelfSignedCert(Crypto &crypto, const uint8_t priv[kPrivLen], const u
     tbs.wrap(0x30, all);
     tbs.wrap(0xA3, all);
 
-    // subjectPublicKeyInfo
-    size_t m = tbs.mark();
-    tbs.raw(pub, kPubLen);
-    tbs.byte(0x00);
-    tbs.wrap(0x03, m);
-    tbs.raw(kKeyAlg, sizeof(kKeyAlg));
-    tbs.wrap(0x30, m);
-
+    writePublicKey(tbs, alg, pub);
     writeName(tbs, commonName); // subject
 
-    m = tbs.mark();
+    size_t m = tbs.mark();
     size_t t = m;
     tbs.raw(kNotAfter, sizeof(kNotAfter) - 1);
     tbs.wrap(0x18, t);
@@ -107,7 +155,7 @@ size_t buildSelfSignedCert(Crypto &crypto, const uint8_t priv[kPrivLen], const u
     tbs.wrap(0x30, m);
 
     writeName(tbs, commonName); // issuer
-    tbs.raw(kSigAlg, sizeof(kSigAlg));
+    writeSigAlg(tbs, alg);
 
     uint8_t serial[16];
     if (!crypto.random(serial, sizeof(serial))) return 0;
@@ -121,10 +169,10 @@ size_t buildSelfSignedCert(Crypto &crypto, const uint8_t priv[kPrivLen], const u
     tbs.wrap(0x30, all);
     if (!tbs.ok()) return 0;
 
-    uint8_t digest[32], sig[kMaxSigLen];
+    uint8_t digest[32], sig[kRsaLen];
     size_t sigLen = 0;
     if (!crypto.sha256(tbs.data(), tbs.size(), digest) ||
-        !crypto.sign(priv, digest, sizeof(digest), sig, &sigLen)) {
+        !signDigest(crypto, alg, priv, pub, digest, sig, &sigLen)) {
         return 0;
     }
 
@@ -133,7 +181,7 @@ size_t buildSelfSignedCert(Crypto &crypto, const uint8_t priv[kPrivLen], const u
     cert.raw(sig, sigLen);
     cert.byte(0x00);
     cert.wrap(0x03, end);
-    cert.raw(kSigAlg, sizeof(kSigAlg));
+    writeSigAlg(cert, alg);
     cert.raw(tbs.data(), tbs.size());
     cert.wrap(0x30, end);
     if (!cert.ok()) return 0;

@@ -39,12 +39,16 @@ private:
     void onReceive(); // interrupt context
     void onSent();    // interrupt context
     void armReceive();
-    bool send(uint8_t *data, size_t len);
+    bool send(const uint8_t *data, size_t len);
+    bool sendPacket(const uint8_t *data, size_t len);
+    bool waitSent();
 
     hsm::CcidReader &_reader;
     usb_ep_t _in, _out;
     rtos::EventFlags _flags;
     volatile bool _configured;
+    volatile bool _txOpen = false; // the last packet was full, so the transfer goes on
+    uint8_t _txPacket[kPacket] __attribute__((aligned(4)));
     volatile bool _requestReady;
     volatile bool _cardResetPending;
     volatile size_t _rxLen;

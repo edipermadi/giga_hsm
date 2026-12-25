@@ -10,7 +10,9 @@
 #include "mbedtls/ecdh.h"
 #include "mbedtls/ecdsa.h"
 #include "mbedtls/ecp.h"
+#include "mbedtls/rsa.h"
 #include "mbedtls/sha256.h"
+#include "rsa_keygen.h"
 
 namespace {
 
@@ -32,9 +34,12 @@ int trngEntropy(void *, unsigned char *out, size_t len) {
 struct Group {
     mbedtls_ecp_group g;
     int err;
-    Group() {
+    size_t len; // of a scalar or coordinate
+    explicit Group(hsm::Algorithm curve) {
+        const bool p256 = curve == hsm::Algorithm::P256;
+        len = p256 ? hsm::kPrivLen : hsm::kPriv384Len;
         mbedtls_ecp_group_init(&g);
-        err = mbedtls_ecp_group_load(&g, MBEDTLS_ECP_DP_SECP256R1);
+        err = mbedtls_ecp_group_load(&g, p256 ? MBEDTLS_ECP_DP_SECP256R1 : MBEDTLS_ECP_DP_SECP384R1);
     }
     ~Group() { mbedtls_ecp_group_free(&g); }
 };
@@ -66,25 +71,25 @@ bool MbedCrypto::sha256(const uint8_t *in, size_t len, uint8_t out[32]) {
     return mbedtls_sha256_ret(in, len, out, 0) == 0;
 }
 
-bool MbedCrypto::generateKey(uint8_t priv[hsm::kPrivLen], uint8_t pub[hsm::kPubLen]) {
-    Group grp;
+bool MbedCrypto::generateKey(hsm::Algorithm curve, uint8_t *priv, uint8_t *pub) {
+    Group grp(curve);
     Mpi d;
     Point q;
     size_t len = 0;
     return grp.err == 0 &&
            mbedtls_ecp_gen_keypair(&grp.g, &d.v, &q.p, mbedtls_ctr_drbg_random, &drbg) == 0 &&
-           mbedtls_mpi_write_binary(&d.v, priv, hsm::kPrivLen) == 0 &&
+           mbedtls_mpi_write_binary(&d.v, priv, grp.len) == 0 &&
            mbedtls_ecp_point_write_binary(&grp.g, &q.p, MBEDTLS_ECP_PF_UNCOMPRESSED, &len, pub,
-                                          hsm::kPubLen) == 0 &&
-           len == hsm::kPubLen;
+                                          2 * grp.len + 1) == 0 &&
+           len == 2 * grp.len + 1;
 }
 
-bool MbedCrypto::sign(const uint8_t priv[hsm::kPrivLen], const uint8_t *digest, size_t digestLen,
-                      uint8_t *sig, size_t *sigLen) {
-    Group grp;
+bool MbedCrypto::sign(hsm::Algorithm curve, const uint8_t *priv, const uint8_t *digest,
+                      size_t digestLen, uint8_t *sig, size_t *sigLen) {
+    Group grp(curve);
     Mpi d, r, s;
     // Deterministic nonce (RFC 6979), with the scalar multiplication blinded.
-    if (grp.err != 0 || mbedtls_mpi_read_binary(&d.v, priv, hsm::kPrivLen) != 0 ||
+    if (grp.err != 0 || mbedtls_mpi_read_binary(&d.v, priv, grp.len) != 0 ||
         mbedtls_ecdsa_sign_det_ext(&grp.g, &r.v, &s.v, &d.v, digest, digestLen, MBEDTLS_MD_SHA256,
                                    mbedtls_ctr_drbg_random, &drbg) != 0) {
         return false;
@@ -106,15 +111,35 @@ bool MbedCrypto::sign(const uint8_t priv[hsm::kPrivLen], const uint8_t *digest, 
     return true;
 }
 
-bool MbedCrypto::ecdh(const uint8_t priv[hsm::kPrivLen], const uint8_t peer[hsm::kPubLen],
-                      uint8_t out[32]) {
-    Group grp;
+bool MbedCrypto::ecdh(hsm::Algorithm curve, const uint8_t *priv, const uint8_t *peer, uint8_t *out) {
+    Group grp(curve);
     Mpi d, z;
     Point q;
-    return grp.err == 0 && mbedtls_mpi_read_binary(&d.v, priv, hsm::kPrivLen) == 0 &&
-           mbedtls_ecp_point_read_binary(&grp.g, &q.p, peer, hsm::kPubLen) == 0 &&
+    return grp.err == 0 && mbedtls_mpi_read_binary(&d.v, priv, grp.len) == 0 &&
+           mbedtls_ecp_point_read_binary(&grp.g, &q.p, peer, 2 * grp.len + 1) == 0 &&
            mbedtls_ecp_check_pubkey(&grp.g, &q.p) == 0 &&
            mbedtls_ecdh_compute_shared(&grp.g, &z.v, &q.p, &d.v, mbedtls_ctr_drbg_random, &drbg) == 0 &&
-           mbedtls_mpi_write_binary(&z.v, out, 32) == 0;
+           mbedtls_mpi_write_binary(&z.v, out, grp.len) == 0;
+}
+
+bool MbedCrypto::generateRsa(uint8_t primes[hsm::kRsaLen], uint8_t modulus[hsm::kRsaLen],
+                             hsm::Progress progress) {
+    return hsm::generateRsaPrimes(mbedtls_ctr_drbg_random, &drbg, primes, modulus, progress);
+}
+
+bool MbedCrypto::rsaPrivate(const uint8_t primes[hsm::kRsaLen], const uint8_t modulus[hsm::kRsaLen],
+                            const uint8_t in[hsm::kRsaLen], uint8_t out[hsm::kRsaLen]) {
+    const uint8_t e[] = {0x01, 0x00, 0x01};
+    const size_t half = hsm::kRsaLen / 2;
+    mbedtls_rsa_context rsa;
+    mbedtls_rsa_init(&rsa, MBEDTLS_RSA_PKCS_V15, 0);
+    // With an RNG, mbedTLS blinds the operation. It also checks the result
+    // against the public key, so a glitch cannot leak a faulty signature.
+    const bool ok = mbedtls_rsa_import_raw(&rsa, modulus, hsm::kRsaLen, primes, half, primes + half,
+                                           half, nullptr, 0, e, sizeof(e)) == 0 &&
+                    mbedtls_rsa_complete(&rsa) == 0 &&
+                    mbedtls_rsa_private(&rsa, mbedtls_ctr_drbg_random, &drbg, in, out) == 0;
+    mbedtls_rsa_free(&rsa);
+    return ok;
 }
 #endif

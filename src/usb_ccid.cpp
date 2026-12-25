@@ -1,6 +1,10 @@
 #ifdef ARDUINO
 #include "usb_ccid.h"
 
+namespace {
+constexpr uint32_t kSendTimeoutMs = 1000; // a host that waits for a reply reads it at once
+}
+
 UsbCcid::UsbCcid(hsm::CcidReader &reader)
     : PluggableUSBModule(1), _reader(reader), _in(0), _out(0), _configured(false),
       _requestReady(false), _cardResetPending(false), _rxLen(0) {
@@ -56,6 +60,8 @@ uint32_t UsbCcid::callback_request(const USBDevice::setup_packet_t *,
 void UsbCcid::callback_state_change(USBDevice::DeviceState state) {
     if (state == USBDevice::Configured) {
         _flags.clear(FLAG_DISCONNECT);
+        _flags.set(FLAG_SENT); // nothing is queued
+        _txOpen = false;
         _configured = true;
     } else {
         _configured = false;
@@ -104,19 +110,35 @@ void UsbCcid::onSent() {
     _flags.set(FLAG_SENT);
 }
 
-bool UsbCcid::send(uint8_t *data, size_t len) {
-    size_t pos = 0;
-    uint32_t n;
+// Waits until the host has read the last packet.
+bool UsbCcid::waitSent() {
+    const uint32_t f = _flags.wait_any(FLAG_SENT | FLAG_DISCONNECT, kSendTimeoutMs, false);
+    return !(f & osFlagsError) && !(f & FLAG_DISCONNECT);
+}
+
+// If the host gives up on a reply, the packet stays queued and later replies are
+// dropped until it is read. The host's driver skips outdated replies by their
+// sequence number. Aborting the transfer instead makes the host's next read fail.
+bool UsbCcid::sendPacket(const uint8_t *data, size_t len) {
+    if (!waitSent()) return false;
+    memcpy(_txPacket, data, len);
+    lock();
+    const bool up = _configured;
+    if (up) {
+        _flags.clear(FLAG_SENT);
+        _txOpen = len == kPacket;
+        write_start(_in, _txPacket, len);
+    }
+    unlock();
+    return up && waitSent();
+}
+
+bool UsbCcid::send(const uint8_t *data, size_t len) {
+    if (_txOpen && !sendPacket(data, 0)) return false; // end a transfer that was cut short
+    size_t pos = 0, n;
     do { // a full last packet is followed by an empty one to end the transfer
         n = len - pos < kPacket ? len - pos : kPacket;
-        _flags.clear(FLAG_SENT);
-        lock();
-        const bool up = _configured;
-        if (up) write_start(_in, data + pos, n);
-        unlock();
-        if (!up) return false;
-        const uint32_t f = _flags.wait_any(FLAG_SENT | FLAG_DISCONNECT, osWaitForever, false);
-        if ((f & osFlagsError) || (f & FLAG_DISCONNECT)) return false;
+        if (!sendPacket(data + pos, n)) return false;
         pos += n;
     } while (n == kPacket);
     return true;

@@ -11,7 +11,8 @@ struct KeyUsage {
 };
 
 // Returns the certificate length, or 0 on failure.
-size_t buildSelfSignedCert(Crypto &crypto, const uint8_t priv[kPrivLen], const uint8_t pub[kPubLen],
+// `priv` and `pub` are the primes and the modulus for RSA.
+size_t buildSelfSignedCert(Crypto &crypto, Algorithm alg, const uint8_t *priv, const uint8_t *pub,
                            const char *commonName, KeyUsage usage, uint8_t *out, size_t outCap);
 
 } // namespace hsm

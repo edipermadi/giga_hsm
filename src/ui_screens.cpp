@@ -106,18 +106,22 @@ void showIdle(const char *tokenName, const char *status, bool ok) {
 }
 
 void showPrompt(const hsm::ApprovalRequest &r, uint32_t timeoutMs) {
-    lv_label_set_text(promptTitle, r.isKeyAgreement ? "Use key for ECDH?" : "Sign with key?");
+    lv_label_set_text(promptTitle, r.action == hsm::ApprovalRequest::Sign           ? "Sign with key?"
+                                   : r.action == hsm::ApprovalRequest::KeyAgreement ? "Use key for ECDH?"
+                                                                                    : "Decrypt or sign with key?");
     lv_label_set_text_fmt(promptKey, "Key %02u: %s", (unsigned)r.keyId, r.keyName);
 
     // The first 8 bytes, enough to compare with what the PC shows. Skip the
     // fixed 04 prefix of a public key.
-    const size_t skip = r.isKeyAgreement ? 1 : 0;
+    const bool peer = r.action == hsm::ApprovalRequest::KeyAgreement;
+    const size_t skip = peer ? 1 : 0;
     char hex[8 * 3 + 1] = "";
     for (size_t i = 0; i < 8 && i + skip < r.dataLen; i++) {
         snprintf(hex + i * 3, 4, "%02X ", r.data[i + skip]);
     }
     lv_label_set_text_fmt(promptData, "%s starts with\n%s",
-                          r.isKeyAgreement ? "Peer public key" : "Digest", hex);
+                          peer ? "Peer public key"
+                          : r.action == hsm::ApprovalRequest::Sign ? "Digest" : "Input", hex);
 
     lv_bar_set_range(promptBar, 0, (int32_t)timeoutMs);
     setTimeLeft(timeoutMs);

@@ -5,6 +5,17 @@ namespace {
 
 constexpr uint32_t kMagic = 0x4D534847; // "GHSM"
 constexpr uint32_t kVersion = 1;
+constexpr uint32_t kExtraMagic = 0x58534847; // "GHSX"
+
+uint32_t crc32(const void *data, size_t len, uint32_t crc = 0) {
+    const uint8_t *p = (const uint8_t *)data;
+    crc = ~crc;
+    while (len--) {
+        crc ^= *p++;
+        for (int b = 0; b < 8; b++) crc = (crc >> 1) ^ (0xEDB88320 & (0u - (crc & 1)));
+    }
+    return ~crc;
+}
 
 // A write cut short by power loss can leave a flash word with an uncorrectable
 // ECC error, and reading that raises a bus fault. Copies flash with precise bus
@@ -39,14 +50,7 @@ bool FlashStore::begin() {
 }
 
 uint32_t FlashStore::checksum(const Record &r) {
-    uint32_t crc = 0xFFFFFFFF;
-    const uint8_t *p = (const uint8_t *)&r.sequence;
-    for (size_t i = 0; i < sizeof(r.sequence) + sizeof(r.state); i++) {
-        if (i == sizeof(r.sequence)) p = (const uint8_t *)&r.state - i;
-        crc ^= p[i];
-        for (int b = 0; b < 8; b++) crc = (crc >> 1) ^ (0xEDB88320 & (0u - (crc & 1)));
-    }
-    return ~crc;
+    return crc32(&r.state, sizeof(r.state), crc32(&r.sequence, sizeof(r.sequence)));
 }
 
 bool FlashStore::readSlot(uint32_t sector, uint32_t slot) {
@@ -122,6 +126,29 @@ bool FlashStore::save(const hsm::CardState &state) {
 bool FlashStore::wipe() {
     _sector = 1;
     _nextSlot = kSlotsPerSector;
-    return _flash.erase(kBase, 2 * kSectorSize) == 0;
+    return _flash.erase(kExtraBase, 3 * kSectorSize) == 0;
+}
+
+bool FlashStore::loadExtra(hsm::ExtraKeys &keys) {
+    const bool ok = readFlash(_extraRaw, kExtraBase, kExtraSize) && _extra.magic == kExtraMagic &&
+                    _extra.version == kVersion && _extra.crc == crc32(&_extra.keys, sizeof(_extra.keys));
+    if (ok) keys = _extra.keys;
+    memset(_extraRaw, 0, sizeof(_extraRaw));
+    return ok;
+}
+
+bool FlashStore::saveExtra(const hsm::ExtraKeys &keys) {
+    memset(_extraRaw, 0, sizeof(_extraRaw));
+    _extra.magic = kExtraMagic;
+    _extra.version = kVersion;
+    _extra.keys = keys;
+    _extra.crc = crc32(&_extra.keys, sizeof(_extra.keys));
+    const uint32_t crc = _extra.crc;
+    bool ok = _flash.erase(kExtraBase, kSectorSize) == 0 &&
+              _flash.program(_extraRaw, kExtraBase, kExtraSize) == 0;
+    ok = ok && readFlash(_extraRaw, kExtraBase, kExtraSize) && _extra.crc == crc &&
+         crc32(&_extra.keys, sizeof(_extra.keys)) == crc;
+    memset(_extraRaw, 0, sizeof(_extraRaw));
+    return ok;
 }
 #endif

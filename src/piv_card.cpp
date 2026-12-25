@@ -25,25 +25,35 @@ enum : uint16_t {
     SW_INTERNAL = 0x6F00,
 };
 
-enum : uint8_t { REF_PIN = 0x80, REF_PUK = 0x81, REF_ADMIN = 0x9B, ALG_P256 = 0x11 };
+enum : uint8_t { REF_PIN = 0x80, REF_PUK = 0x81, REF_ADMIN = 0x9B };
 
 const uint8_t kPivAid[] = {0xA0, 0x00, 0x00, 0x03, 0x08, 0x00, 0x00, 0x10, 0x00, 0x01, 0x00};
 const uint8_t kDefaultPin[8] = {'1', '2', '3', '4', '5', '6', 0xFF, 0xFF};
 const uint8_t kDefaultPuk[8] = {'1', '2', '3', '4', '5', '6', '7', '8'};
 
+enum class Use : uint8_t { Sign, Ecdh, Rsa };
+
 struct SlotInfo {
     uint8_t ref;
     const char *name;
     uint8_t certTag; // last byte of the 5FC1xx object tag
-    bool canSign;
+    uint8_t keyId;   // the PKCS#11 ID OpenSC gives this slot
+    Algorithm alg;
+    Use use;
     bool pinAlways;
     KeyUsage usage;
 };
-const SlotInfo kSlots[kNumKeys] = {
-    {0x9A, "Authentication", 0x05, true, false, {7, 0x80}},  // authentication: digitalSignature
-    {0x9C, "Digital signature", 0x0A, true, true, {6, 0xC0}},   // signature: + nonRepudiation
-    {0x9D, "Key management", 0x0B, false, false, {3, 0x08}}, // key management: keyAgreement
+const SlotInfo kSlots[] = {
+    // In CardState::keys, in this order
+    {0x9A, "Authentication", 0x05, 1, Algorithm::P256, Use::Sign, false, {7, 0x80}}, // digitalSignature
+    {0x9C, "Digital signature", 0x0A, 2, Algorithm::P256, Use::Sign, true, {6, 0xC0}}, // + nonRepudiation
+    {0x9D, "Key management", 0x0B, 3, Algorithm::P256, Use::Ecdh, false, {3, 0x08}}, // keyAgreement
+    // In ExtraKeys. PIV's "retired key" slots are the only spare ones.
+    {0x82, "P-384 signature", 0x0D, 5, Algorithm::P384, Use::Sign, false, {7, 0x80}},
+    {0x83, "RSA-2048", 0x0E, 6, Algorithm::Rsa2048, Use::Rsa, false, {5, 0xA0}}, // + keyEncipherment
+    {0x84, "P-384 key agreement", 0x0F, 7, Algorithm::P384, Use::Ecdh, false, {3, 0x08}},
 };
+constexpr size_t kNumSlots = sizeof(kSlots) / sizeof(kSlots[0]);
 
 void secureZero(void *p, size_t n) {
     volatile uint8_t *v = static_cast<volatile uint8_t *>(p);
@@ -76,8 +86,12 @@ bool readTlv(const uint8_t *&p, const uint8_t *end, uint8_t &tag, const uint8_t 
     if (len == 0x81) {
         if (p == end) return false;
         len = *p++;
+    } else if (len == 0x82) {
+        if (end - p < 2) return false;
+        len = (size_t)p[0] << 8 | p[1];
+        p += 2;
     } else if (len >= 0x80) {
-        return false; // nothing longer fits in a short APDU
+        return false;
     }
     if ((size_t)(end - p) < len) return false;
     val = p;
@@ -101,21 +115,53 @@ size_t putLength(uint8_t *p, size_t len) {
     return 3;
 }
 
+// Describes an RSA input for the user. PKCS#1 v1.5 signature padding is
+// recognisable, so then the digest inside it can be shown.
+void describeRsa(const uint8_t in[kRsaLen], ApprovalRequest &request) {
+    request.action = ApprovalRequest::RsaRaw;
+    request.data = in;
+    request.dataLen = kRsaLen;
+    if (in[0] != 0x00 || in[1] != 0x01) return;
+    size_t i = 2;
+    while (i < kRsaLen && in[i] == 0xFF) i++;
+    if (i < 10 || i == kRsaLen || in[i] != 0x00) return;
+    request.action = ApprovalRequest::Sign;
+    request.data = in + i + 1;
+    request.dataLen = kRsaLen - i - 1;
+    const size_t digestLens[] = {20, 28, 32, 48, 64};
+    for (size_t n : digestLens) { // DigestInfo ends in an OCTET STRING
+        const uint8_t *digest = in + kRsaLen - n;
+        if (request.dataLen > n + 2 && request.data[0] == 0x30 && digest[-2] == 0x04 && digest[-1] == n) {
+            request.data = digest;
+            request.dataLen = n;
+            return;
+        }
+    }
+}
+
 } // namespace
 
 PivCard::PivCard(Crypto &crypto, Store &store, Approver &approver)
-    : _crypto(crypto), _store(store), _approver(approver), _state(), _ready(false), _pinVerified(false),
-      _pinFresh(false), _respLen(0), _respPos(0) {}
+    : _crypto(crypto), _store(store), _approver(approver), _progress(nullptr), _state(), _extra(),
+      _haveExtra(false), _ready(false), _pinVerified(false),
+      _pinFresh(false), _chainLen(0), _respLen(0), _respPos(0) {}
 
 bool PivCard::begin() {
     reset();
-    _ready = _store.load(_state) || provision();
-    return _ready;
+    _ready = false;
+    if (!_store.load(_state) && !provision()) return false;
+    // A mismatch means a factory reset was interrupted before these were replaced.
+    _haveExtra = (_store.loadExtra(_extra) &&
+                  memcmp(_extra.guid, _state.guid, sizeof(_state.guid)) == 0) ||
+                 provisionExtra();
+    _ready = true; // the original keys work even if the extra ones could not be made
+    return true;
 }
 
 void PivCard::reset() {
     _pinVerified = false;
     _pinFresh = false;
+    _chainLen = 0;
     _respLen = _respPos = 0;
 }
 
@@ -149,9 +195,9 @@ bool PivCard::provision() {
 
     for (size_t i = 0; i < kNumKeys; i++) {
         KeySlot &k = _state.keys[i];
-        if (!_crypto.generateKey(k.priv, k.pub)) return false;
-        k.certLen = (uint16_t)buildSelfSignedCert(_crypto, k.priv, k.pub, tokenName, kSlots[i].usage,
-                                                  k.cert, sizeof(k.cert));
+        if (!_crypto.generateKey(Algorithm::P256, k.priv, k.pub)) return false;
+        k.certLen = (uint16_t)buildSelfSignedCert(_crypto, Algorithm::P256, k.priv, k.pub, tokenName,
+                                                  kSlots[i].usage, k.cert, sizeof(k.cert));
         if (k.certLen == 0) return false;
     }
     if (!hashSecret(REF_PIN, kDefaultPin, _state.pinHash) ||
@@ -160,6 +206,44 @@ bool PivCard::provision() {
     }
     _state.pinRetries = _state.pukRetries = kMaxRetries;
     return _store.save(_state);
+}
+
+bool PivCard::provisionExtra() {
+    memset(&_extra, 0, sizeof(_extra));
+    memcpy(_extra.guid, _state.guid, sizeof(_state.guid));
+    char tokenName[kNameLen];
+    name(tokenName);
+
+    P384Slot *const ec[] = {&_extra.sign384, &_extra.ecdh384};
+    const size_t ecSlot[] = {3, 5};
+    for (size_t i = 0; i < 2; i++) {
+        P384Slot &k = *ec[i];
+        if (_progress) _progress();
+        if (!_crypto.generateKey(Algorithm::P384, k.priv, k.pub)) return false;
+        k.certLen = (uint16_t)buildSelfSignedCert(_crypto, Algorithm::P384, k.priv, k.pub, tokenName,
+                                                  kSlots[ecSlot[i]].usage, k.cert, sizeof(k.cert));
+        if (k.certLen == 0) return false;
+    }
+    RsaSlot &rsa = _extra.rsa;
+    if (!_crypto.generateRsa(rsa.primes, rsa.modulus, _progress)) return false;
+    rsa.certLen = (uint16_t)buildSelfSignedCert(_crypto, Algorithm::Rsa2048, rsa.primes, rsa.modulus,
+                                                tokenName, kSlots[4].usage, rsa.cert, sizeof(rsa.cert));
+    return rsa.certLen != 0 && _store.saveExtra(_extra);
+}
+
+size_t PivCard::slotCount() const { return _haveExtra ? kNumSlots : kNumKeys; }
+
+PivCard::Key PivCard::key(size_t slot) const {
+    if (slot < kNumKeys) {
+        const KeySlot &k = _state.keys[slot];
+        return {k.priv, k.pub, k.cert, k.certLen};
+    }
+    if (kSlots[slot].alg == Algorithm::Rsa2048) {
+        const RsaSlot &k = _extra.rsa;
+        return {k.primes, k.modulus, k.cert, k.certLen};
+    }
+    const P384Slot &k = kSlots[slot].use == Use::Sign ? _extra.sign384 : _extra.ecdh384;
+    return {k.priv, k.pub, k.cert, k.certLen};
 }
 
 void PivCard::respond(const uint8_t *data, size_t len) {
@@ -200,16 +284,40 @@ size_t PivCard::transceive(const uint8_t *apdu, size_t len, uint8_t *out) {
         sw = SW_WRONG_LENGTH;
     } else if (!_ready) {
         sw = SW_INTERNAL;
-    } else if (a.cla == 0x10) {
-        _pinFresh = false;
-        sw = SW_CHAINING_UNSUPPORTED;
+    } else if (a.cla == 0x10) { // one part of a longer command
+        const bool more = _chainLen > 0 && memcmp(_chainHeader, apdu + 1, 3) == 0;
+        if (!more) _chainLen = 0;
+        if (a.ins != 0x87) {
+            _pinFresh = false;
+            sw = SW_CHAINING_UNSUPPORTED;
+        } else if (a.lc == 0 || _chainLen + a.lc > sizeof(_chain)) {
+            _chainLen = 0;
+            _pinFresh = false;
+            sw = SW_WRONG_LENGTH;
+        } else {
+            memcpy(_chainHeader, apdu + 1, 3);
+            memcpy(_chain + _chainLen, a.data, a.lc);
+            _chainLen += a.lc;
+            sw = SW_OK;
+        }
     } else if (a.cla != 0x00) {
         _pinFresh = false;
         sw = SW_CLA_UNSUPPORTED;
     } else if (isGetResponse) {
         sw = _respPos < _respLen ? SW_OK : SW_CONDITIONS;
     } else {
-        sw = dispatch(a);
+        if (_chainLen > 0 && memcmp(_chainHeader, apdu + 1, 3) == 0) { // the last part
+            if (_chainLen + a.lc > sizeof(_chain)) {
+                lengthOk = false;
+            } else {
+                if (a.lc) memcpy(_chain + _chainLen, a.data, a.lc);
+                a.data = _chain;
+                a.lc += _chainLen;
+            }
+        }
+        _chainLen = 0;
+        if (!lengthOk) _pinFresh = false;
+        sw = lengthOk ? dispatch(a) : (uint16_t)SW_WRONG_LENGTH;
     }
 
     size_t n = 0;
@@ -298,9 +406,16 @@ uint16_t PivCard::getData(const Apdu &a) {
         return SW_OK;
     }
 
-    for (size_t i = 0; i < kNumKeys; i++) {
+    if (tagBytes[2] == 0x0C && _haveExtra) { // Key History: how many retired slots are in use
+        const uint8_t history[] = {0x53, 0x0A, 0xC1, 0x01, kNumSlots - kNumKeys, 0xC2, 0x01, 0x00,
+                                   0xF3, 0x00, 0xFE, 0x00};
+        respond(history, sizeof(history));
+        return SW_OK;
+    }
+
+    for (size_t i = 0; i < slotCount(); i++) {
         if (tagBytes[2] != kSlots[i].certTag) continue;
-        const KeySlot &k = _state.keys[i];
+        const Key k = key(i);
         uint8_t lenBuf[3];
         const size_t certHdr = 1 + putLength(lenBuf, k.certLen);
         uint8_t *w = _resp;
@@ -424,34 +539,58 @@ uint16_t PivCard::generalAuthenticate(const Apdu &a, bool pinJustVerified) {
     }
 
     size_t slot = 0;
-    while (slot < kNumKeys && kSlots[slot].ref != a.p2) slot++;
-    if (slot == kNumKeys) return SW_REF_NOT_FOUND;
-    if (a.p1 != ALG_P256) return SW_WRONG_P1P2;
-    if (!_pinVerified || (kSlots[slot].pinAlways && !pinJustVerified)) return SW_SECURITY_STATUS;
+    while (slot < slotCount() && kSlots[slot].ref != a.p2) slot++;
+    if (slot == slotCount()) return SW_REF_NOT_FOUND;
+    const SlotInfo &info = kSlots[slot];
+    if (a.p1 != (uint8_t)info.alg) return SW_WRONG_P1P2;
+    if (!_pinVerified || (info.pinAlways && !pinJustVerified)) return SW_SECURITY_STATUS;
 
-    uint8_t result[kMaxSigLen];
-    size_t resultLen = 0;
-    const uint8_t *priv = _state.keys[slot].priv;
-    const bool sign = kSlots[slot].canSign;
-    if (sign ? (!input || inputLen == 0 || inputLen > 32) : (!peer || peerLen != kPubLen)) {
-        return SW_WRONG_DATA;
+    const size_t fieldLen = info.alg == Algorithm::P256 ? kPrivLen : kPriv384Len;
+    ApprovalRequest request = {info.keyId, info.name, ApprovalRequest::Sign, input, inputLen};
+    switch (info.use) {
+        case Use::Sign:
+            if (!input || inputLen == 0 || inputLen > fieldLen) return SW_WRONG_DATA;
+            break;
+        case Use::Ecdh:
+            if (!peer || peerLen != 2 * fieldLen + 1) return SW_WRONG_DATA;
+            request.action = ApprovalRequest::KeyAgreement;
+            request.data = peer;
+            request.dataLen = peerLen;
+            break;
+        case Use::Rsa:
+            if (!input || inputLen != kRsaLen) return SW_WRONG_DATA;
+            describeRsa(input, request);
+            break;
     }
-    const ApprovalRequest request = {(uint8_t)(slot + 1), kSlots[slot].name, !sign,
-                                     sign ? input : peer, sign ? inputLen : peerLen};
     if (!_approver.approve(request)) return SW_CONDITIONS;
 
-    if (sign) {
-        if (!_crypto.sign(priv, input, inputLen, result, &resultLen)) return SW_INTERNAL;
-    } else {
-        if (!_crypto.ecdh(priv, peer, result)) return SW_WRONG_DATA;
-        resultLen = 32;
+    uint8_t result[kRsaLen];
+    size_t resultLen = 0;
+    const Key k = key(slot);
+    switch (info.use) {
+        case Use::Sign:
+            if (!_crypto.sign(info.alg, k.priv, input, inputLen, result, &resultLen)) return SW_INTERNAL;
+            break;
+        case Use::Ecdh:
+            if (!_crypto.ecdh(info.alg, k.priv, peer, result)) return SW_WRONG_DATA;
+            resultLen = fieldLen;
+            break;
+        case Use::Rsa:
+            if (!_crypto.rsaPrivate(k.priv, k.pub, input, result)) return SW_WRONG_DATA;
+            resultLen = kRsaLen;
+            break;
     }
 
-    uint8_t r[4 + kMaxSigLen] = {0x7C, (uint8_t)(resultLen + 2), 0x82, (uint8_t)resultLen};
-    memcpy(r + 4, result, resultLen);
-    respond(r, 4 + resultLen);
+    uint8_t lenBuf[3];
+    uint8_t *w = _resp;
+    *w++ = 0x7C;
+    w += putLength(w, 1 + putLength(lenBuf, resultLen) + resultLen);
+    *w++ = 0x82;
+    w += putLength(w, resultLen);
+    memcpy(w, result, resultLen);
+    _respLen = (size_t)(w - _resp) + resultLen;
+    _respPos = 0;
     secureZero(result, sizeof(result));
-    secureZero(r, sizeof(r));
     return SW_OK;
 }
 
@@ -460,7 +599,9 @@ uint16_t PivCard::factoryReset(const Apdu &a) {
     if (a.p1 || a.p2 || a.lc) return SW_WRONG_P1P2;
     if (_state.pinRetries || _state.pukRetries) return SW_CONDITIONS;
     _pinVerified = false;
+    _haveExtra = false;
     _ready = _store.wipe() && provision();
+    if (_ready) _haveExtra = provisionExtra();
     return _ready ? SW_OK : SW_MEMORY_FAILURE;
 }
 

@@ -9,10 +9,13 @@ public:
 
     bool random(uint8_t *out, size_t len) override;
     bool sha256(const uint8_t *in, size_t len, uint8_t out[32]) override;
-    bool generateKey(uint8_t priv[hsm::kPrivLen], uint8_t pub[hsm::kPubLen]) override;
-    bool sign(const uint8_t priv[hsm::kPrivLen], const uint8_t *digest, size_t digestLen,
+    bool generateKey(hsm::Algorithm curve, uint8_t *priv, uint8_t *pub) override;
+    bool sign(hsm::Algorithm curve, const uint8_t *priv, const uint8_t *digest, size_t digestLen,
               uint8_t *sig, size_t *sigLen) override;
-    bool ecdh(const uint8_t priv[hsm::kPrivLen], const uint8_t peer[hsm::kPubLen],
-              uint8_t out[32]) override;
+    bool ecdh(hsm::Algorithm curve, const uint8_t *priv, const uint8_t *peer, uint8_t *out) override;
+    bool generateRsa(uint8_t primes[hsm::kRsaLen], uint8_t modulus[hsm::kRsaLen],
+                     hsm::Progress progress) override;
+    bool rsaPrivate(const uint8_t primes[hsm::kRsaLen], const uint8_t modulus[hsm::kRsaLen],
+                    const uint8_t in[hsm::kRsaLen], uint8_t out[hsm::kRsaLen]) override;
 };
 #endif

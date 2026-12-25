@@ -168,12 +168,12 @@ static void testEcdh() {
     Rig r;
     r.start();
     uint8_t priv[32], pub[65], z[32];
-    r.crypto.generateKey(priv, pub);
+    r.crypto.generateKey(hsm::Algorithm::P256, priv, pub);
     Bytes cmd = cat({0, 0x87, 0x11, 0x9D, 71, 0x7C, 69, 0x82, 0, 0x85, 65}, Bytes(pub, pub + 65)), o;
     CHECK(r.apdu(cmd) == 0x6982);
     CHECK(r.apdu(verify("123456")) == 0x9000);
     CHECK(r.apdu(cmd, &o) == 0x9000 && o.size() == 36);
-    CHECK(r.crypto.ecdh(priv, r.store.saved.keys[2].pub, z) && !memcmp(z, &o[4], 32));
+    CHECK(r.crypto.ecdh(hsm::Algorithm::P256, priv, r.store.saved.keys[2].pub, z) && !memcmp(z, &o[4], 32));
     cmd.back() ^= 1; // no longer on the curve
     CHECK(r.apdu(cmd) == 0x6A80);
 }
@@ -182,7 +182,7 @@ static void testApproval() {
     Rig r;
     r.start();
     uint8_t priv[32], pub[65];
-    r.crypto.generateKey(priv, pub);
+    r.crypto.generateKey(hsm::Algorithm::P256, priv, pub);
     const Bytes ecdh = cat({0, 0x87, 0x11, 0x9D, 71, 0x7C, 69, 0x82, 0, 0x85, 65}, Bytes(pub, pub + 65));
     const Bytes digest(32, 0x5A);
     const Bytes ops[] = {signCmd(0x9A, digest), signCmd(0x9C, digest), ecdh};
@@ -200,7 +200,7 @@ static void testApproval() {
         Bytes o;
         CHECK(r.apdu(ops[i], &o) == 0x6985 && o.empty());
         CHECK(r.approver.calls == 1);
-        CHECK(r.approver.last.keyId == i + 1 && r.approver.last.isKeyAgreement == (i == 2));
+        CHECK(r.approver.last.keyId == i + 1 && (r.approver.last.action == hsm::ApprovalRequest::KeyAgreement) == (i == 2));
         CHECK(r.approver.last.dataLen == (i == 2 ? 65u : 32u));
         r.approver.allow = true;
         CHECK(r.apdu(verify("123456")) == 0x9000);
@@ -213,6 +213,111 @@ static void testApproval() {
     r.approver.allow = false;
     CHECK(r.apdu(ops[1]) == 0x6985);
     CHECK(r.apdu(ops[1]) == 0x6982);
+}
+
+static Bytes tlv(uint8_t tag, const Bytes &v) {
+    Bytes h = {tag};
+    if (v.size() >= 0x100) h = {tag, 0x82, (uint8_t)(v.size() >> 8), (uint8_t)v.size()};
+    else if (v.size() >= 0x80) h = {tag, 0x81, (uint8_t)v.size()};
+    else h.push_back((uint8_t)v.size());
+    return cat(h, v);
+}
+// GENERAL AUTHENTICATE of any length, chained when needed.
+static unsigned genAuth(Rig &r, uint8_t alg, uint8_t key, uint8_t tag, const Bytes &v, Bytes *o) {
+    Bytes b = tlv(0x7C, cat({0x82, 0}, tlv(tag, v)));
+    while (b.size() > 255) {
+        CHECK(r.apdu(cat({0x10, 0x87, alg, key, 255}, Bytes(b.begin(), b.begin() + 255))) == 0x9000);
+        b.erase(b.begin(), b.begin() + 255);
+    }
+    return r.apdu(cat(cat({0, 0x87, alg, key, (uint8_t)b.size()}, b), {0}), o);
+}
+
+static void testExtraKeys() {
+    Rig r;
+    r.start();
+    Bytes o;
+    CHECK(r.apdu({0, 0xCB, 0x3F, 0xFF, 5, 0x5C, 3, 0x5F, 0xC1, 0x0C, 0}, &o) == 0x9000);
+    CHECK(o.size() == 12 && o[4] == 3);
+    const uint32_t usage[] = {X509v3_KU_DIGITAL_SIGNATURE,
+                              X509v3_KU_DIGITAL_SIGNATURE | X509v3_KU_KEY_ENCIPHERMENT,
+                              X509v3_KU_KEY_AGREEMENT};
+    X509 *x[3];
+    for (int i = 0; i < 3; i++) {
+        x[i] = cert(r, (uint8_t)(0x0D + i));
+        CHECK(X509_verify(x[i], X509_get0_pubkey(x[i])) == 1);
+        CHECK(X509_get_key_usage(x[i]) == usage[i]);
+    }
+    CHECK(EVP_PKEY_get_bits(X509_get0_pubkey(x[0])) == 384);
+    CHECK(EVP_PKEY_get_bits(X509_get0_pubkey(x[1])) == 2048);
+
+    const Bytes digest(48, 0x5A);
+    CHECK(genAuth(r, 0x14, 0x82, 0x81, digest, &o) == 0x6982);
+    CHECK(r.apdu(verify("123456")) == 0x9000);
+
+    // P-384 signature
+    CHECK(genAuth(r, 0x14, 0x82, 0x81, digest, &o) == 0x9000);
+    CHECK(r.approver.last.keyId == 5 && r.approver.last.action == hsm::ApprovalRequest::Sign);
+    EVP_PKEY_CTX *c = EVP_PKEY_CTX_new(X509_get0_pubkey(x[0]), nullptr);
+    EVP_PKEY_verify_init(c);
+    CHECK(o.size() > 4 && EVP_PKEY_verify(c, &o[4], o.size() - 4, digest.data(), 48) == 1);
+    EVP_PKEY_CTX_free(c);
+    CHECK(genAuth(r, 0x11, 0x82, 0x81, digest, &o) == 0x6A86); // wrong algorithm for the slot
+    CHECK(genAuth(r, 0x14, 0x82, 0x81, Bytes(49, 1), &o) == 0x6A80);
+
+    // P-384 ECDH
+    uint8_t priv[48], pub[97], z[48];
+    r.crypto.generateKey(hsm::Algorithm::P384, priv, pub);
+    CHECK(genAuth(r, 0x14, 0x84, 0x85, Bytes(pub, pub + 97), &o) == 0x9000 && o.size() == 52);
+    CHECK(r.approver.last.keyId == 7);
+    CHECK(r.crypto.ecdh(hsm::Algorithm::P384, priv, r.store.extra.ecdh384.pub, z) && !memcmp(z, &o[4], 48));
+    pub[96] ^= 1;
+    CHECK(genAuth(r, 0x14, 0x84, 0x85, Bytes(pub, pub + 97), &o) == 0x6A80);
+
+    // RSA: a PKCS#1 v1.5 signature is recognised and its digest is shown
+    const Bytes info = {0x30, 0x31, 0x30, 0x0D, 6, 9, 0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2, 1, 5, 0, 4, 0x20};
+    const Bytes hash(32, 0xC3);
+    Bytes em = {0, 1};
+    em.resize(256 - 1 - info.size() - 32, 0xFF);
+    em = cat(cat(cat(em, {0}), info), hash);
+    CHECK(genAuth(r, 0x07, 0x83, 0x81, em, &o) == 0x9000 && o.size() == 264);
+    CHECK(r.approver.last.keyId == 6 && r.approver.last.action == hsm::ApprovalRequest::Sign);
+    CHECK(r.approver.last.dataLen == 32);
+    c = EVP_PKEY_CTX_new(X509_get0_pubkey(x[1]), nullptr);
+    EVP_PKEY_verify_init(c);
+    EVP_PKEY_CTX_set_rsa_padding(c, RSA_PKCS1_PADDING);
+    EVP_PKEY_CTX_set_signature_md(c, EVP_sha256());
+    CHECK(EVP_PKEY_verify(c, &o[8], 256, hash.data(), 32) == 1);
+    EVP_PKEY_CTX_free(c);
+
+    em[1] = 2;
+    CHECK(genAuth(r, 0x07, 0x83, 0x81, em, &o) == 0x9000);
+    CHECK(r.approver.last.action == hsm::ApprovalRequest::RsaRaw && r.approver.last.dataLen == 256);
+    CHECK(genAuth(r, 0x07, 0x83, 0x81, Bytes(256, 0xFF), &o) == 0x6A80); // not below the modulus
+    CHECK(genAuth(r, 0x07, 0x83, 0x81, Bytes(255, 1), &o) == 0x6A80);
+    r.approver.allow = false;
+    CHECK(genAuth(r, 0x07, 0x83, 0x81, em, &o) == 0x6985);
+    r.approver.allow = true;
+
+    // Chaining: too long, abandoned, and dropped by a reset
+    const Bytes part = cat({0x10, 0x87, 0x07, 0x83, 255}, Bytes(255, 0x7C));
+    CHECK(r.apdu(part) == 0x9000);
+    CHECK(r.apdu(part) == 0x6700);
+    CHECK(r.apdu(part) == 0x9000);
+    CHECK(r.apdu({0, 0x20, 0, 0x80}) == 0x9000); // another command ends it
+    CHECK(genAuth(r, 0x14, 0x82, 0x81, digest, &o) == 0x9000);
+    for (X509 *cert : x) X509_free(cert);
+
+    // An upgrade adds the keys and leaves the existing state alone.
+    const hsm::CardState before = r.store.saved;
+    const int saves = r.store.saves;
+    r.store.extraValid = false;
+    CHECK(r.card.begin() && r.card.hasExtraKeys());
+    CHECK(r.store.saves == saves && !memcmp(&before, &r.store.saved, sizeof(before)));
+    // They are kept on the next start, but replaced if they belong to another card.
+    const hsm::ExtraKeys kept = r.store.extra;
+    CHECK(r.card.begin() && !memcmp(&kept, &r.store.extra, sizeof(kept)));
+    r.store.extra.guid[0] ^= 1;
+    CHECK(r.card.begin() && memcmp(kept.rsa.primes, r.store.extra.rsa.primes, 256) != 0);
 }
 
 static void testPins() {
@@ -263,17 +368,21 @@ static void testMalformed() {
     r.start();
     CHECK(r.apdu({0, 0xA4, 4}) == 0x6700);
     CHECK(r.apdu({0, 0xA4, 4, 0, 9, 1}) == 0x6700);
-    CHECK(r.apdu({0x10, 0x87, 0x11, 0x9A, 1, 0}) == 0x6884);
+    CHECK(r.apdu({0x10, 0x20, 0x00, 0x80, 1, 0}) == 0x6884); // only GENERAL AUTHENTICATE chains
     CHECK(r.apdu({0, 0xC0, 0, 0, 0}) == 0x6985);
     CHECK(r.apdu({0, 0x99, 0, 0}) == 0x6D00);
     CHECK(r.apdu({0, 0xDB, 0x3F, 0xFF, 1, 0}) == 0x6982);
     // Random and mutated commands; run under ASan/UBSan. The PIN is right half
     // the time, so key operations are reached too.
     srand(1);
-    const Bytes seeds[] = {signCmd(0x9A, Bytes(32, 1)), signCmd(0x9D, Bytes(32, 1)), verify("123456"),
+    Bytes rsaPart = {0x10, 0x87, 0x07, 0x83, 200, 0x7C, 0x82, 1, 6, 0x82, 0, 0x81, 0x82, 1, 0};
+    rsaPart.resize(205, 0x11);
+    Bytes rsaEnd = {0, 0x87, 0x07, 0x83, 66};
+    rsaEnd.resize(71, 0x11);
+    const Bytes seeds[] = {rsaPart, rsaEnd, signCmd(0x82, Bytes(48, 1)), signCmd(0x9A, Bytes(32, 1)), signCmd(0x9D, Bytes(32, 1)), verify("123456"),
                            {0, 0xCB, 0x3F, 0xFF, 5, 0x5C, 3, 0x5F, 0xC1, 5, 0}, {0, 0xC0, 0, 0, 0}};
     for (int i = 0; i < 100000; i++) {
-        Bytes c = seeds[rand() % 5];
+        Bytes c = seeds[rand() % 8];
         for (int n = rand() % 4; n; n--) c[rand() % c.size()] = (uint8_t)rand();
         if (rand() % 4 == 0) c.resize(rand() % 262);
         Bytes o = r.ccid(0x6F, c);
@@ -291,6 +400,7 @@ int main() {
     testSigning();
     testEcdh();
     testApproval();
+    testExtraKeys();
     testPins();
     testMalformed();
     printf("%d checks, %d failures\n", checks, failures);

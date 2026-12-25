@@ -1,6 +1,8 @@
 // Virtual smart card implementing the subset of the PIV card application
 // (NIST SP 800-73) that OpenSC's PKCS#11 module needs.
 #pragma once
+#include <atomic>
+
 #include "hsm_types.h"
 
 namespace hsm {
@@ -13,9 +15,13 @@ public:
 
     PivCard(Crypto &crypto, Store &store, Approver &approver);
 
+    // Called during a factory reset, whose key generation takes several seconds.
+    void setProgress(Progress progress) { _progress = progress; }
+
     // Loads the stored state, creating keys and certificates on first use.
     bool begin();
     bool ready() const { return _ready; }
+    bool hasExtraKeys() const { return _haveExtra; } // P-384 and RSA
 
     // Token name as shown by PKCS#11, e.g. "Giga HSM 1A2B3C4D".
     void name(char out[kNameLen]) const;
@@ -36,7 +42,16 @@ private:
         size_t le;
     };
 
+    // Where a slot's key lives, whichever structure it is stored in.
+    struct Key {
+        const uint8_t *priv, *pub, *cert;
+        size_t certLen;
+    };
+    Key key(size_t slot) const;
+    size_t slotCount() const;
+
     bool provision();
+    bool provisionExtra();
     uint16_t dispatch(const Apdu &a);
     uint16_t select(const Apdu &a);
     uint16_t getData(const Apdu &a);
@@ -55,11 +70,17 @@ private:
     Crypto &_crypto;
     Store &_store;
     Approver &_approver;
+    Progress _progress;
     CardState _state;
-    bool _ready;
+    ExtraKeys _extra;
+    bool _haveExtra;
+    std::atomic<bool> _ready; // begin() may run in another thread than process()
     bool _pinVerified;
     bool _pinFresh; // the previous command was a successful VERIFY
-    uint8_t _resp[kMaxCertLen + 16];
+    uint8_t _chain[300]; // data of a command sent in several parts
+    size_t _chainLen;
+    uint8_t _chainHeader[3];
+    uint8_t _resp[1000 + 16]; // largest certificate object
     size_t _respLen;
     size_t _respPos;
 };
