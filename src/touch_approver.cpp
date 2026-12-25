@@ -7,6 +7,7 @@
 #include <lvgl.h>
 #include <string.h>
 
+#include "board_io.h"
 #include "ui_screens.h"
 
 namespace {
@@ -27,7 +28,10 @@ void readTouch(lv_indev_t *, lv_indev_data_t *data) {
     static uint32_t lastContact;
     static bool pressed = false;
     GDTpoint_t points[15]; // the library trusts the controller's 4-bit count
-    if (touch.getTouchPoints(points) > 0) {
+    wire1Lock().lock();
+    const bool contact = touch.getTouchPoints(points) > 0;
+    wire1Lock().unlock();
+    if (contact) {
         last.x = points[0].x;
         last.y = points[0].y;
         lastContact = millis();

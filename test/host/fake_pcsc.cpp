@@ -1,6 +1,7 @@
 // A libpcsclite stand-in whose only reader is this project's CCID and card
 // code. OpenSC loads it through `provider_library`, so its real PKCS#11 module
-// can be tested without a board or pcscd. State lives in $GIGA_HSM_STATE.
+// can be tested without a board or pcscd. State lives in $GIGA_HSM_STATE. With
+// $GIGA_HSM_SEALED the security chip is set up, so stored keys are encrypted.
 #include <stdlib.h>
 
 #include "../../src/ccid.h"
@@ -24,14 +25,19 @@ static const char kName[] = "Giga HSM (host test) 00 00";
 
 struct Sim {
     HostCrypto crypto;
-    FileStore store{getenv("GIGA_HSM_STATE") ? getenv("GIGA_HSM_STATE") : "giga_hsm_state.bin"};
+    PowerCut power;
+    FileFlash flash{power, getenv("GIGA_HSM_STATE") ? getenv("GIGA_HSM_STATE") : "giga_hsm_state.bin"};
+    hsm::FlashStore store{flash};
+    SimAtecc simulated{power};
+    hsm::Atecc chip{simulated};
     HostApprover approver;
-    hsm::PivCard card{crypto, store, approver};
+    hsm::PivCard card{crypto, store, approver, chip};
     hsm::CcidReader reader{card};
     uint8_t reply[hsm::CcidReader::kMaxMessage];
 
     Sim() {
         approver.allow = !getenv("GIGA_HSM_DENY");
+        if (getenv("GIGA_HSM_SEALED")) simulated.lockWith(0x42);
         card.begin();
     }
     size_t send(uint8_t type, const uint8_t *data = nullptr, size_t len = 0) {

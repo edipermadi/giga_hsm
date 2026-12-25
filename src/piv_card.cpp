@@ -114,23 +114,36 @@ void describeRsa(const uint8_t in[kRsaLen], ApprovalRequest &request) {
 
 } // namespace
 
-PivCard::PivCard(Crypto &crypto, Store &store, Approver &approver)
-    : _crypto(crypto), _store(store), _approver(approver),
-      _secrets(crypto, store, approver), _progress(nullptr), _state(), _extra(),
+PivCard::PivCard(Crypto &crypto, Store &store, Approver &approver, SecureElement &chip)
+    : _crypto(crypto), _store(store), _approver(approver), _vault(crypto, chip),
+      _secrets(crypto, store, approver, _vault), _progress(nullptr), _state(), _seals(), _extra(), _extraSeals(),
       _haveExtra(false), _ready(false), _pinVerified(false), _pinFresh(false),
       _secretsPin(false), _chainLen(0), _respLen(0), _respPos(0) {}
 
 bool PivCard::begin() {
     reset();
     _ready = false;
-    if (!_store.load(_state) && !provision()) return false;
-    // A mismatch means a factory reset was interrupted before these were replaced.
-    _haveExtra = (_store.loadExtra(_extra) &&
-                  memcmp(_extra.guid, _state.guid, sizeof(_state.guid)) == 0) ||
-                 provisionExtra();
-    _secrets.begin(_state.guid);
+    if (!_store.load(_state, _seals) && !provision()) return false;
+    _haveExtra = loadRest();
     _ready = true; // the original keys work even if the extra ones could not be made
     return true;
+}
+
+bool PivCard::loadRest() {
+    // A mismatch means a factory reset was interrupted before these were replaced.
+    const bool have = (_store.loadExtra(_extra, _extraSeals) &&
+                       memcmp(_extra.guid, _state.guid, sizeof(_state.guid)) == 0) ||
+                      // An encrypted card saved them before its state, and cannot
+                      // encrypt new ones without the PIN.
+                      (!sealed() && provisionExtra());
+    _secrets.begin(_state.guid, sealed());
+    return have;
+}
+
+PivCard::Protection PivCard::protection() const {
+    if (!sealed()) return Protection::None;
+    const bool all = _secrets.sealed() && (!_haveExtra || _extraSeals.scheme == kSchemeSealed);
+    return all ? Protection::Full : Protection::Partial;
 }
 
 void PivCard::reset() {
@@ -141,6 +154,7 @@ void PivCard::reset() {
 
 void PivCard::logOut() {
     _pinVerified = _pinFresh = _secretsPin = false;
+    _vault.close();
     _secrets.endSession();
 }
 
@@ -162,6 +176,7 @@ void PivCard::name(char out[kNameLen]) const {
 
 bool PivCard::provision() {
     memset(&_state, 0, sizeof(_state));
+    memset(&_seals, 0, sizeof(_seals));
     if (!_crypto.random(_state.guid, sizeof(_state.guid)) ||
         !_crypto.random(_state.salt, sizeof(_state.salt))) {
         return false;
@@ -184,11 +199,20 @@ bool PivCard::provision() {
         return false;
     }
     _state.pinRetries = _state.pukRetries = kMaxRetries;
-    return _store.save(_state);
+    if (_vault.chip().state() != SecureElement::State::Ready) return _store.save(_state, _seals);
+
+    // The state goes last: once it is stored, the PIN is needed to encrypt more.
+    const bool ok = _vault.chip().hasSecrets(_crypto) && _vault.create() && makeExtra() && sealExtra() &&
+                    sealCard();
+    _vault.close();
+    return ok;
 }
 
-bool PivCard::provisionExtra() {
+bool PivCard::provisionExtra() { return makeExtra() && _store.saveExtra(_extra, _extraSeals); }
+
+bool PivCard::makeExtra() {
     memset(&_extra, 0, sizeof(_extra));
+    memset(&_extraSeals, 0, sizeof(_extraSeals));
     memcpy(_extra.guid, _state.guid, sizeof(_state.guid));
     char tokenName[kNameLen];
     name(tokenName);
@@ -207,7 +231,77 @@ bool PivCard::provisionExtra() {
     if (!_crypto.generateRsa(rsa.primes, rsa.modulus, _progress)) return false;
     rsa.certLen = (uint16_t)buildSelfSignedCert(_crypto, Algorithm::Rsa2048, rsa.primes, rsa.modulus,
                                                 tokenName, kSlots[4].usage, rsa.cert, sizeof(rsa.cert));
-    return rsa.certLen != 0 && _store.saveExtra(_extra);
+    return rsa.certLen != 0;
+}
+
+// Encrypts the original keys with the open vault, and replaces the PIN and PUK
+// hashes, which could be used to try PINs. Everything is checked before the old
+// copy in flash is given up.
+bool PivCard::sealCard() {
+    CardState next = _state;
+    CardSeals seals = {};
+    seals.scheme = kSchemeSealed;
+    seals.rounds = KeyVault::kRounds;
+    bool ok = _vault.wrap(_state.guid, REF_PIN, _state.pinHash, seals.rounds, next.pinHash, seals.pin) &&
+              _vault.wrap(_state.guid, REF_PUK, _state.pukHash, seals.rounds, next.pukHash, seals.puk);
+    for (size_t i = 0; ok && i < kNumKeys; i++) {
+        ok = _vault.encrypt(_state.guid, kSlots[i].ref, nullptr, 0, next.keys[i].priv, kPrivLen, seals.keys[i]);
+    }
+    using Result = KeyVault::Result;
+    ok = ok &&
+         _vault.open(_state.guid, REF_PUK, _state.pukHash, seals.rounds, next.pukHash, seals.puk) == Result::Ok &&
+         _vault.open(_state.guid, REF_PIN, _state.pinHash, seals.rounds, next.pinHash, seals.pin) == Result::Ok;
+    for (size_t i = 0; ok && i < kNumKeys; i++) {
+        uint8_t priv[kPrivLen];
+        memcpy(priv, next.keys[i].priv, sizeof(priv));
+        ok = _vault.decrypt(_state.guid, kSlots[i].ref, nullptr, 0, priv, sizeof(priv), seals.keys[i]) &&
+             memcmp(priv, _state.keys[i].priv, sizeof(priv)) == 0;
+        secureZero(priv, sizeof(priv));
+    }
+    if (_progress) _progress();
+    if (!ok || !_store.save(next, seals)) return false;
+    _state = next; // overwrites the last plain copy in RAM
+    _seals = seals;
+    return true;
+}
+
+bool PivCard::sealExtra() {
+    if (_extraSeals.scheme == kSchemeSealed) return true;
+    bool ok = _vault.encrypt(_state.guid, 0x82, nullptr, 0, _extra.sign384.priv, kPriv384Len, _extraSeals.sign384) &&
+                    _vault.encrypt(_state.guid, 0x83, nullptr, 0, _extra.rsa.primes, kRsaLen, _extraSeals.rsa) &&
+                    _vault.encrypt(_state.guid, 0x84, nullptr, 0, _extra.ecdh384.priv, kPriv384Len, _extraSeals.ecdh384);
+    if (ok) {
+        _extraSeals.scheme = kSchemeSealed;
+        if (_progress) _progress();
+        ok = _store.saveExtra(_extra, _extraSeals);
+    }
+    // Flash still has the plain ones, for another attempt at the next login.
+    if (!ok) _haveExtra = _store.loadExtra(_extra, _extraSeals);
+    return ok;
+}
+
+// Encrypts what an interrupted encryptStorage() left in the clear.
+bool PivCard::sealRest() {
+    const bool extra = !_haveExtra || sealExtra();
+    return _secrets.seal(_progress) && extra;
+}
+
+uint16_t PivCard::encryptStorage(const Apdu &a) {
+    using State = SecureElement::State;
+    if (a.p1 || a.p2 || a.lc) return SW_WRONG_P1P2;
+    if (sealed()) return protection() == Protection::Full ? SW_OK : SW_SECURITY_STATUS; // log in to finish
+    const State chip = _vault.chip().state();
+    if (chip == State::Missing || chip == State::Unusable) return SW_NOT_FOUND;
+    logOut();
+    ApprovalRequest request = {};
+    request.action = chip == State::Ready ? ApprovalRequest::EncryptStorage : ApprovalRequest::LockChipAndEncrypt;
+    request.keyName = request.otherKeyName = "";
+    if (!_approver.approve(request)) return SW_CONDITIONS;
+    if (_progress) _progress();
+    if (chip != State::Ready && !_vault.chip().setUp(_crypto)) return SW_MEMORY_FAILURE;
+    const bool ok = _vault.chip().hasSecrets(_crypto) && _vault.create() && sealCard() && sealRest();
+    _vault.close();
+    return ok ? SW_OK : SW_MEMORY_FAILURE;
 }
 
 size_t PivCard::slotCount() const { return _haveExtra ? kNumSlots : kNumKeys; }
@@ -215,14 +309,23 @@ size_t PivCard::slotCount() const { return _haveExtra ? kNumSlots : kNumKeys; }
 PivCard::Key PivCard::key(size_t slot) const {
     if (slot < kNumKeys) {
         const KeySlot &k = _state.keys[slot];
-        return {k.priv, k.pub, k.cert, k.certLen};
+        return {k.priv, k.pub, k.cert, k.certLen, kPrivLen, sealed() ? &_seals.keys[slot] : nullptr};
     }
+    const bool extraSealed = _extraSeals.scheme == kSchemeSealed;
     if (kSlots[slot].alg == Algorithm::Rsa2048) {
         const RsaSlot &k = _extra.rsa;
-        return {k.primes, k.modulus, k.cert, k.certLen};
+        return {k.primes, k.modulus, k.cert, k.certLen, kRsaLen, extraSealed ? &_extraSeals.rsa : nullptr};
     }
-    const P384Slot &k = kSlots[slot].use == Use::Sign ? _extra.sign384 : _extra.ecdh384;
-    return {k.priv, k.pub, k.cert, k.certLen};
+    const bool sign = kSlots[slot].use == Use::Sign;
+    const P384Slot &k = sign ? _extra.sign384 : _extra.ecdh384;
+    const Seal &seal = sign ? _extraSeals.sign384 : _extraSeals.ecdh384;
+    return {k.priv, k.pub, k.cert, k.certLen, kPriv384Len, extraSealed ? &seal : nullptr};
+}
+
+bool PivCard::privateKey(size_t slot, uint8_t out[kRsaLen]) {
+    const Key k = key(slot);
+    memcpy(out, k.priv, k.privLen);
+    return !k.seal || _vault.decrypt(_state.guid, kSlots[slot].ref, nullptr, 0, out, k.privLen, *k.seal);
 }
 
 void PivCard::respond(const uint8_t *data, size_t len) {
@@ -303,6 +406,8 @@ size_t PivCard::transceive(const uint8_t *apdu, size_t len, uint8_t *out) {
         sw = lengthOk ? dispatch(a) : (uint16_t)SW_WRONG_LENGTH;
     }
 
+    if (!_pinVerified && !_secretsPin) _vault.close();
+
     size_t n = 0;
     if (sw == SW_OK && _respPos < _respLen) {
         n = _respLen - _respPos;
@@ -353,6 +458,7 @@ uint16_t PivCard::secretCommand(const Apdu &a) {
         if (a.p1 == 0xFF || a.lc) _secrets.endSession();
         return sw;
     }
+    if (a.ins == 0x21) return encryptStorage(a);
     size_t len = 0;
     const uint16_t sw =
         _secrets.process(a.ins, a.p1, a.p2, a.data, a.lc, _secretsPin, _progress, _resp, &len);
@@ -449,39 +555,77 @@ bool PivCard::hashSecret(uint8_t which, const uint8_t secret[8], uint8_t out[32]
     return ok;
 }
 
+// Encrypted storage has no hash to compare with. The right PIN opens the vault,
+// and a wrong one does not.
+KeyVault::Result PivCard::compareSecret(uint8_t which, const uint8_t secret[8]) {
+    using Result = KeyVault::Result;
+    const bool isPin = which == REF_PIN;
+    const uint8_t *expected = isPin ? _state.pinHash : _state.pukHash;
+    uint8_t actual[32];
+    Result result = Result::Error;
+    if (hashSecret(which, secret, actual)) {
+        if (sealed()) {
+            result = _vault.open(_state.guid, which, actual, _seals.rounds, expected, isPin ? _seals.pin : _seals.puk);
+        } else {
+            result = equalConstantTime(actual, expected, sizeof(actual)) ? Result::Ok : Result::Wrong;
+        }
+    }
+    secureZero(actual, sizeof(actual));
+    return result;
+}
+
 // The attempt is recorded in flash before the comparison, so cutting the power
-// after a wrong guess does not give the attempt back. A failed PIN check ends
-// every login.
+// after a wrong guess does not give the attempt back. It is given back when the
+// security chip did not answer. A failed PIN check ends every login.
 uint16_t PivCard::checkSecret(uint8_t which, const uint8_t secret[8]) {
     uint8_t &retries = which == REF_PIN ? _state.pinRetries : _state.pukRetries;
-    const uint8_t *expected = which == REF_PIN ? _state.pinHash : _state.pukHash;
     uint16_t sw = SW_OK;
-    uint8_t actual[32];
     if (retries == 0) {
         sw = SW_BLOCKED;
     } else {
         retries--;
-        if (!_store.save(_state)) {
+        if (!_store.save(_state, _seals)) {
             sw = SW_MEMORY_FAILURE;
-        } else if (!hashSecret(which, secret, actual)) {
-            sw = SW_INTERNAL;
-        } else if (!equalConstantTime(actual, expected, sizeof(actual))) {
-            sw = retries ? (0x63C0 | retries) : (uint16_t)SW_BLOCKED;
         } else {
-            retries = kMaxRetries;
-            if (!_store.save(_state)) sw = SW_MEMORY_FAILURE;
+            const KeyVault::Result result = compareSecret(which, secret);
+            if (result == KeyVault::Result::Wrong) {
+                sw = retries ? (0x63C0 | retries) : (uint16_t)SW_BLOCKED;
+            } else {
+                if (result == KeyVault::Result::Ok) {
+                    retries = kMaxRetries;
+                } else {
+                    retries++;
+                    sw = SW_INTERNAL;
+                }
+                if (!_store.save(_state, _seals)) sw = SW_MEMORY_FAILURE;
+            }
         }
     }
+    if (sw == SW_OK && sealed()) sealRest(); // if this fails, the next login tries again
     if (sw != SW_OK && which == REF_PIN) logOut();
     return sw;
 }
 
 uint16_t PivCard::storeSecret(uint8_t which, const uint8_t secret[8]) {
-    if (!hashSecret(which, secret, which == REF_PIN ? _state.pinHash : _state.pukHash)) {
-        return SW_INTERNAL;
+    const bool isPin = which == REF_PIN;
+    uint8_t *stored = isPin ? _state.pinHash : _state.pukHash;
+    uint8_t hash[32], wrapped[32];
+    Seal seal = {};
+    bool ok = hashSecret(which, secret, hash);
+    if (ok && sealed()) { // the vault is open: this always follows a correct PIN or PUK
+        ok = _vault.wrap(_state.guid, which, hash, _seals.rounds, wrapped, seal);
+        if (ok) {
+            memcpy(stored, wrapped, sizeof(wrapped));
+            (isPin ? _seals.pin : _seals.puk) = seal;
+            _seals.generation++;
+        }
+    } else if (ok) {
+        memcpy(stored, hash, sizeof(hash));
     }
-    (which == REF_PIN ? _state.pinRetries : _state.pukRetries) = kMaxRetries;
-    return _store.save(_state) ? SW_OK : SW_MEMORY_FAILURE;
+    secureZero(hash, sizeof(hash));
+    if (!ok) return SW_INTERNAL;
+    (isPin ? _state.pinRetries : _state.pukRetries) = kMaxRetries;
+    return _store.save(_state, _seals) ? SW_OK : SW_MEMORY_FAILURE;
 }
 
 uint16_t PivCard::verify(const Apdu &a, bool &loggedIn) {
@@ -576,22 +720,22 @@ uint16_t PivCard::generalAuthenticate(const Apdu &a, bool pinJustVerified) {
     }
     if (!_approver.approve(request)) return SW_CONDITIONS;
 
-    uint8_t result[kRsaLen];
+    uint8_t result[kRsaLen], priv[kRsaLen];
     size_t resultLen = 0;
-    const Key k = key(slot);
-    switch (info.use) {
-        case Use::Sign:
-            if (!_crypto.sign(info.alg, k.priv, input, inputLen, result, &resultLen)) return SW_INTERNAL;
-            break;
-        case Use::Ecdh:
-            if (!_crypto.ecdh(info.alg, k.priv, peer, result)) return SW_WRONG_DATA;
-            resultLen = fieldLen;
-            break;
-        case Use::Rsa:
-            if (!_crypto.rsaPrivate(k.priv, k.pub, input, result)) return SW_WRONG_DATA;
-            resultLen = kRsaLen;
-            break;
+    uint16_t sw = SW_OK;
+    if (!privateKey(slot, priv)) {
+        sw = SW_INTERNAL;
+    } else if (info.use == Use::Sign) {
+        if (!_crypto.sign(info.alg, priv, input, inputLen, result, &resultLen)) sw = SW_INTERNAL;
+    } else if (info.use == Use::Ecdh) {
+        if (!_crypto.ecdh(info.alg, priv, peer, result)) sw = SW_WRONG_DATA;
+        resultLen = fieldLen;
+    } else {
+        if (!_crypto.rsaPrivate(priv, key(slot).pub, input, result)) sw = SW_WRONG_DATA;
+        resultLen = kRsaLen;
     }
+    secureZero(priv, sizeof(priv));
+    if (sw != SW_OK) return sw;
 
     uint8_t lenBuf[3];
     uint8_t *w = _resp;
@@ -610,13 +754,12 @@ uint16_t PivCard::generalAuthenticate(const Apdu &a, bool pinJustVerified) {
 uint16_t PivCard::factoryReset(const Apdu &a) {
     if (a.p1 || a.p2 || a.lc) return SW_WRONG_P1P2;
     if (_state.pinRetries || _state.pukRetries) return SW_CONDITIONS;
+    // An encrypted card must not come back unencrypted.
+    if (sealed() && _vault.chip().state() != SecureElement::State::Ready) return SW_INTERNAL;
     logOut();
     _haveExtra = false;
     _ready = _store.wipe(_progress) && provision();
-    if (_ready) {
-        _haveExtra = provisionExtra();
-        _secrets.begin(_state.guid);
-    }
+    if (_ready) _haveExtra = loadRest();
     return _ready ? SW_OK : SW_MEMORY_FAILURE;
 }
 

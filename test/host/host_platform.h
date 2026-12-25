@@ -11,8 +11,10 @@
 #include <string.h>
 
 #include <string>
+#include <vector>
 
-#include "../../src/hsm_types.h"
+#include "../../src/atecc.h"
+#include "../../src/flash_store.h"
 
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 
@@ -161,32 +163,33 @@ public:
 
 class MemStore : public hsm::Store {
 public:
-    bool load(hsm::CardState &s) override {
-        if (valid) s = saved;
+    bool load(hsm::CardState &s, hsm::CardSeals &e) override {
+        if (valid) s = saved, e = seals;
         return valid;
     }
-    bool save(const hsm::CardState &s) override {
+    bool save(const hsm::CardState &s, const hsm::CardSeals &e) override {
         if (failSaves) return false;
-        saved = s;
+        saved = s, seals = e;
         valid = true;
         saves++;
         return true;
     }
-    bool loadExtra(hsm::ExtraKeys &k) override {
-        if (extraValid) k = extra;
+    bool loadExtra(hsm::ExtraKeys &k, hsm::ExtraSeals &e) override {
+        if (extraValid) k = extra, e = extraSeals;
         return extraValid;
     }
-    bool saveExtra(const hsm::ExtraKeys &k) override {
-        extra = k;
-        return extraValid = !failSaves;
+    bool saveExtra(const hsm::ExtraKeys &k, const hsm::ExtraSeals &e) override {
+        if (failSaves) return false;
+        extra = k, extraSeals = e;
+        return extraValid = true;
     }
-    bool loadSecrets(hsm::SecretTable &k) override {
-        if (secretsValid) k = secrets;
+    bool loadSecrets(hsm::SecretTable &k, hsm::SecretSeals &e) override {
+        if (secretsValid) k = secrets, e = secretSeals;
         return secretsValid;
     }
-    bool saveSecrets(const hsm::SecretTable &k, hsm::Progress) override {
+    bool saveSecrets(const hsm::SecretTable &k, const hsm::SecretSeals &e, hsm::Progress) override {
         if (failSaves) return false;
-        secrets = k;
+        secrets = k, secretSeals = e;
         return secretsValid = true;
     }
     bool wipe(hsm::Progress) override {
@@ -194,41 +197,218 @@ public:
         return true;
     }
     hsm::CardState saved;
+    hsm::CardSeals seals;
     hsm::ExtraKeys extra;
+    hsm::ExtraSeals extraSeals;
     hsm::SecretTable secrets;
+    hsm::SecretSeals secretSeals;
     bool valid = false, extraValid = false, secretsValid = false, failSaves = false;
     int saves = 0;
 };
 
-class FileStore : public hsm::Store {
+// Cuts the power at the given step. From then on nothing works until it is restored.
+struct PowerCut {
+    int left = -1; // steps until the cut; negative for never
+    bool dead = false;
+    int steps = 0;
+    // True if this step is the one interrupted
+    bool step() {
+        steps++;
+        if (left > 0 && --left == 0) return dead = true;
+        return false;
+    }
+    void restore() { left = -1, dead = false, steps = 0; }
+};
+
+// The STM32's flash. Writes and erases stop halfway when the power is cut, and
+// can leave a unit that cannot be read.
+class SimFlash : public hsm::Flash {
 public:
-    explicit FileStore(const char *path) : _path(path) {}
-    bool load(hsm::CardState &s) override { return get(_path, &s, sizeof(s)); }
-    bool save(const hsm::CardState &s) override { return put(_path, &s, sizeof(s)); }
-    bool loadExtra(hsm::ExtraKeys &k) override { return get(_path + ".extra", &k, sizeof(k)); }
-    bool saveExtra(const hsm::ExtraKeys &k) override { return put(_path + ".extra", &k, sizeof(k)); }
-    bool loadSecrets(hsm::SecretTable &k) override { return get(_path + ".secrets", &k, sizeof(k)); }
-    bool saveSecrets(const hsm::SecretTable &k, hsm::Progress) override {
-        return put(_path + ".secrets", &k, sizeof(k));
+    static constexpr uint32_t kStart = hsm::FlashStore::kSecretBase, kSize = hsm::FlashStore::kEnd - kStart;
+    explicit SimFlash(PowerCut &power) : bytes(kSize, 0xFF), bad(kSize / kUnit, 0), _power(power) {}
+
+    bool read(void *out, uint32_t address, size_t len) override {
+        if (_power.dead || !inside(address, len)) return false;
+        for (size_t i = (address - kStart) / kUnit; i < (address - kStart + len) / kUnit; i++) {
+            if (bad[i]) return false;
+        }
+        memcpy(out, &bytes[address - kStart], len);
+        return true;
     }
-    bool wipe(hsm::Progress) override {
-        remove((_path + ".extra").c_str());
-        remove((_path + ".secrets").c_str());
-        return remove(_path.c_str()) == 0;
+    bool program(const void *data, uint32_t address, size_t len) override {
+        if (_power.dead || !inside(address, len)) return false;
+        const uint32_t pos = address - kStart, units = (uint32_t)len / kUnit;
+        for (size_t i = 0; i < len; i++) {
+            if (bytes[pos + i] != 0xFF) misuse = true; // must be erased first
+        }
+        const bool cut = _power.step();
+        const uint32_t done = cut ? (uint32_t)rand() % (units + 1) : units;
+        memcpy(&bytes[pos], data, done * kUnit);
+        if (cut && done < units && rand() % 2) bad[pos / kUnit + done] = 1;
+        return !cut;
     }
+    bool erase(uint32_t address) override {
+        if (_power.dead || !inside(address, kSectorSize) || address % kSectorSize) return false;
+        const bool cut = _power.step();
+        const uint32_t pos = address - kStart, units = kSectorSize / kUnit;
+        // Interrupted: nothing, everything, or random units erased, some of them unreadable
+        const int how = cut ? rand() % 3 : 1;
+        for (uint32_t i = 0; i < units && how; i++) {
+            const bool gone = how == 1 || rand() % 2;
+            if (gone) memset(&bytes[pos + i * kUnit], 0xFF, kUnit);
+            bad[pos / kUnit + i] = how == 2 && rand() % 8 == 0;
+        }
+        return !cut;
+    }
+    bool contains(const void *what, size_t len) const {
+        return memmem(bytes.data(), bytes.size(), what, len) != nullptr;
+    }
+    std::vector<uint8_t> bytes, bad;
+    bool misuse = false;
 
 private:
-    static bool get(const std::string &path, void *data, size_t len) {
-        FILE *f = fopen(path.c_str(), "rb");
-        if (!f) return false;
-        bool ok = fread(data, len, 1, f) == 1;
-        fclose(f);
-        return ok;
+    static bool inside(uint32_t address, size_t len) {
+        return address >= kStart && address % kUnit == 0 && len % kUnit == 0 && address + len <= kStart + kSize;
     }
-    static bool put(const std::string &path, const void *data, size_t len) {
-        FILE *f = fopen(path.c_str(), "wb");
+    PowerCut &_power;
+};
+
+// An ATECC608A as seen over I2C, with the locking rules of its datasheet.
+class SimAtecc : public hsm::AteccBus {
+public:
+    explicit SimAtecc(PowerCut &power) : _power(power) {
+        static const uint8_t kHead[16] = {0x01, 0x23, 1, 2, 0, 0, 0x60, 3, 4, 5, 6, 7, 0xEE, 0x61, 0x51, 0};
+        // As read from a new Giga R1
+        static const char kRest[] =
+            "C0000000" "83208720" "8F20C48F" "8F8F8F8F" "9F8FAF8F" "00000000" "00000000" "00000000"
+            "0000AF8F" "FFFFFFFF" "00000000" "FFFFFFFF" "00000000" "00000000" "00000000" "00000000"
+            "00000000" "00005555" "FFFF0000" "00000000" "33003300" "33001C00" "1C001C00" "1C001C00"
+            "3C003C00" "3C003C00" "3C003C00" "3C001C00";
+        memcpy(config, kHead, 16);
+        for (int i = 0; i < 112; i++) config[16 + i] = (uint8_t)std::stoi(std::string(kRest + 2 * i, 2), nullptr, 16);
+        memset(slots, 0xFF, sizeof(slots));
+    }
+    // Locked, with secrets that depend only on `seed`
+    void lockWith(uint8_t seed) {
+        memset(slots[4], seed, 32);
+        memset(slots[7], seed ^ 0x55, 32);
+        config[86] = config[87] = 0;
+    }
+    bool locked(int which) const { return config[which] != 0x55; }
+
+    void wake() override {
+        if (missing || _power.dead) return;
+        _awake = true;
+        _out = {0x04, 0x11, 0x33, 0x43};
+    }
+    void wait(unsigned) override {}
+    bool read(uint8_t *data, size_t len) override {
+        if (!_awake || _power.dead || fail()) return false;
+        if (_busy > 0) return _busy--, false;
+        for (size_t i = 0; i < len; i++) data[i] = i < _out.size() ? _out[i] : 0xFF;
+        if (len && noise && rand() % noise == 0) data[rand() % len] ^= 0x10;
+        return true;
+    }
+    bool write(const uint8_t *data, size_t len) override {
+        if (!_awake || _power.dead || fail()) return false;
+        if (data[0] == 0x01) return _awake = false, true;
+        std::vector<uint8_t> p(data + 1, data + len);
+        if (data[0] != 0x03 || p.size() < 7 || p[0] != p.size()) return false;
+        if (noise && rand() % noise == 0) p[rand() % p.size()] ^= 0x10;
+        _busy = 2;
+        const uint16_t sum = hsm::Atecc::crc(p.data(), p.size() - 2);
+        if ((p[p.size() - 2] | p[p.size() - 1] << 8) != sum) return reply({0xFF}), true;
+        run(p[1], p[2], (uint16_t)(p[3] | p[4] << 8), p.data() + 5, p.size() - 7);
+        return true;
+    }
+
+    uint8_t config[128], slots[16][32];
+    uint32_t counter = 0;
+    int locks = 0, macs = 0;
+    bool missing = false;
+    int noise = 0; // one transfer in this many is damaged or lost
+
+private:
+    bool fail() { return missing || (noise && rand() % noise == 0); }
+    void reply(std::vector<uint8_t> d) {
+        d.insert(d.begin(), (uint8_t)(d.size() + 3));
+        const uint16_t sum = hsm::Atecc::crc(d.data(), d.size());
+        d.push_back((uint8_t)sum);
+        d.push_back((uint8_t)(sum >> 8));
+        _out = d;
+    }
+    void run(uint8_t op, uint8_t p1, uint16_t p2, const uint8_t *data, size_t len) {
+        const bool configLocked = locked(87), dataLocked = locked(86);
+        const unsigned slot = p2 >> 3 & 15;
+        reply({0x0F}); // unless something below works
+        if (op == 0x02 && p1 == 0x80 && p2 < 32) {
+            reply(std::vector<uint8_t>(config + p2 * 4, config + p2 * 4 + 32));
+        } else if (op == 0x1B) {
+            std::vector<uint8_t> r(32);
+            for (size_t i = 0; i < 32; i++) r[i] = configLocked ? (uint8_t)rand() : i % 4 < 2 ? 0xFF : 0;
+            reply(r);
+        } else if (op == 0x12 && p1 == 0x82 && len == 32) {
+            if (!configLocked || dataLocked) return; // all slots used here are never writable later
+            if (_power.step()) return;
+            memcpy(slots[slot], data, 32);
+            reply({0});
+        } else if (op == 0x17 && p1 == 0x00) {
+            if (configLocked) return;
+            if (p2 != hsm::Atecc::crc(config, 128)) return;
+            if (_power.step()) return;
+            config[87] = 0, locks++;
+            reply({0});
+            _power.step(); // locked, but the answer never arrives
+        } else if (op == 0x17 && p1 == 0x81) {
+            if (!configLocked || dataLocked) return;
+            if (_power.step()) return;
+            config[86] = 0, locks++;
+            reply({0});
+            _power.step();
+        } else if (op == 0x08 && p1 == 0 && p2 < 16 && len == 32) {
+            if (!dataLocked) return;
+            const uint16_t slotConfig = (uint16_t)(config[20 + 2 * p2] | config[21 + 2 * p2] << 8);
+            if (slotConfig & 0x20) { // limited use
+                if (counter >= 2097151) return;
+                counter++;
+            }
+            macs++;
+            uint8_t m[88] = {}, d[32];
+            memcpy(m, slots[p2], 32);
+            memcpy(m + 32, data, 32);
+            m[64] = 0x08, m[66] = (uint8_t)p2;
+            m[79] = config[12], m[84] = config[0], m[85] = config[1];
+            EVP_Digest(m, sizeof(m), d, nullptr, EVP_sha256(), nullptr);
+            reply(std::vector<uint8_t>(d, d + 32));
+        } else if (op == 0x24 && p1 == 0 && p2 == 0) {
+            reply({(uint8_t)counter, (uint8_t)(counter >> 8), (uint8_t)(counter >> 16), 0});
+        }
+    }
+    PowerCut &_power;
+    bool _awake = false;
+    int _busy = 0;
+    std::vector<uint8_t> _out;
+};
+
+// Keeps the simulated board's flash in a file.
+class FileFlash : public SimFlash {
+public:
+    FileFlash(PowerCut &power, const char *path) : SimFlash(power), _path(path) {
+        if (FILE *f = fopen(path, "rb")) {
+            if (fread(bytes.data(), 1, bytes.size(), f) != bytes.size()) abort();
+            fclose(f);
+        }
+    }
+    bool program(const void *data, uint32_t address, size_t len) override {
+        return SimFlash::program(data, address, len) && store();
+    }
+    bool erase(uint32_t address) override { return SimFlash::erase(address) && store(); }
+
+private:
+    bool store() {
+        FILE *f = fopen(_path.c_str(), "wb");
         if (!f) return false;
-        bool ok = fwrite(data, len, 1, f) == 1;
+        const bool ok = fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
         return fclose(f) == 0 && ok;
     }
     std::string _path;

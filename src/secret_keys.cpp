@@ -8,6 +8,8 @@
 namespace hsm {
 namespace {
 
+constexpr uint8_t kDomain = 0x01; // for KeyVault; PivCard uses its key references
+
 enum : uint8_t { OP_MAC = 1, OP_CHECK = 2, OP_ENCRYPT = 3, OP_DECRYPT = 4 };
 
 uint32_t get32(const uint8_t *p) {
@@ -35,16 +37,51 @@ void printable(const SecretKey &key, char out[kMaxLabelLen + 1]) {
 
 } // namespace
 
-SecretKeys::SecretKeys(Crypto &crypto, Store &store, Approver &approver)
-    : _crypto(crypto), _store(store), _approver(approver), _table(), _approved(0),
+SecretKeys::SecretKeys(Crypto &crypto, Store &store, Approver &approver, KeyVault &vault)
+    : _crypto(crypto), _store(store), _approver(approver), _vault(vault), _table(), _seals(), _approved(0),
       _collecting(false), _dataLen(0), _resultPos(0), _resultLen(0), _data() {}
 
-void SecretKeys::begin(const uint8_t guid[16]) {
+void SecretKeys::begin(const uint8_t guid[16], bool sealed) {
     endSession();
     // A mismatch means a factory reset was interrupted before these were erased.
-    if (_store.loadSecrets(_table) && memcmp(_table.guid, guid, sizeof(_table.guid)) == 0) return;
-    secureZero(&_table, sizeof(_table));
-    memcpy(_table.guid, guid, sizeof(_table.guid));
+    if (!_store.loadSecrets(_table, _seals) || memcmp(_table.guid, guid, sizeof(_table.guid)) != 0) {
+        secureZero(&_table, sizeof(_table));
+        memset(&_seals, 0, sizeof(_seals));
+        memcpy(_table.guid, guid, sizeof(_table.guid));
+    }
+    bool empty = true;
+    for (const SecretKey &k : _table.keys) empty = empty && k.serial == 0;
+    if (empty) _seals.scheme = sealed ? kSchemeSealed : kSchemePlain;
+}
+
+// Everything about a key is authenticated, so its flags cannot be changed in flash.
+bool SecretKeys::sealValue(SecretKey &key, Seal &seal) {
+    return _vault.encrypt(_table.guid, kDomain, &key, offsetof(SecretKey, value), key.value,
+                          sizeof(key.value), seal);
+}
+
+bool SecretKeys::getValue(const SecretKey &key, Value &out) {
+    memcpy(out.bytes, key.value, sizeof(out.bytes));
+    return !sealed() || _vault.decrypt(_table.guid, kDomain, &key, offsetof(SecretKey, value), out.bytes,
+                                       sizeof(out.bytes), _seals.keys[&key - _table.keys]);
+}
+
+bool SecretKeys::seal(Progress progress) {
+    if (sealed()) return true;
+    bool empty = true;
+    for (size_t i = 0; i < kNumSecrets; i++) {
+        SecretKey &k = _table.keys[i];
+        if (k.serial == 0) continue;
+        empty = false;
+        if (!sealValue(k, _seals.keys[i])) { // go back to the plain copies in flash
+            _store.loadSecrets(_table, _seals);
+            return false;
+        }
+    }
+    _seals.scheme = kSchemeSealed;
+    if (empty || _store.saveSecrets(_table, _seals, progress)) return true;
+    _store.loadSecrets(_table, _seals); // for another attempt at the next login
+    return false;
 }
 
 void SecretKeys::endSession() {
@@ -200,7 +237,9 @@ uint16_t SecretKeys::create(const uint8_t *data, size_t len, Source source, Prog
         memcpy(k.value, data + head, k.valueLen);
     } else if (source == Unwrap) {
         if (!approve(*wrapping, ApprovalRequest::UnwrapKey, data + head, valueLen)) return SW_CONDITIONS;
-        if (!unwrapKey(_crypto, wrapping->value, wrapping->valueLen, data + head, k.valueLen, k.value)) {
+        Value kek;
+        if (!getValue(*wrapping, kek)) return SW_INTERNAL;
+        if (!unwrapKey(_crypto, kek.bytes, wrapping->valueLen, data + head, k.valueLen, k.value)) {
             return SW_VERIFICATION_FAILED;
         }
     } else if (!_crypto.random(k.value, k.valueLen)) {
@@ -214,9 +253,15 @@ uint16_t SecretKeys::create(const uint8_t *data, size_t len, Source source, Prog
         _table.lastSerial = get32(r) >> 1;
     }
     k.serial = ++_table.lastSerial;
+    Seal seal = {};
+    if (sealed() && !sealValue(k, seal)) {
+        secureZero(&k, sizeof(k));
+        return SW_INTERNAL;
+    }
     _table.keys[slot] = k;
+    _seals.keys[slot] = seal;
     _approved &= ~(1u << slot);
-    const bool saved = _store.saveSecrets(_table, progress);
+    const bool saved = _store.saveSecrets(_table, _seals, progress);
     if (!saved) secureZero(&_table.keys[slot], sizeof(k));
     put32(resp, k.serial);
     secureZero(&k, sizeof(k));
@@ -232,8 +277,11 @@ uint16_t SecretKeys::remove(const uint8_t *data, size_t len, Progress progress) 
     if (!approve(*k, ApprovalRequest::DeleteKey, nullptr, 0)) return SW_CONDITIONS;
     SecretKey old = *k;
     secureZero(k, sizeof(*k));
-    const bool saved = _store.saveSecrets(_table, progress);
-    if (!saved) *k = old;
+    Seal &seal = _seals.keys[k - _table.keys];
+    const Seal oldSeal = seal;
+    secureZero(&seal, sizeof(seal));
+    const bool saved = _store.saveSecrets(_table, _seals, progress);
+    if (!saved) *k = old, seal = oldSeal;
     secureZero(&old, sizeof(old));
     return saved ? SW_OK : SW_MEMORY_FAILURE;
 }
@@ -244,7 +292,11 @@ uint16_t SecretKeys::wrap(const uint8_t *data, size_t len, uint8_t *resp, size_t
     if (!wrapping || !k) return SW_REF_NOT_FOUND;
     if (wrapping->type != SecretKey::AesWrap || !(k->flags & SecretKey::Exportable)) return SW_WRONG_DATA;
     if (!approve(*k, ApprovalRequest::ExportKey, nullptr, 0, wrapping)) return SW_CONDITIONS;
-    if (!wrapKey(_crypto, wrapping->value, wrapping->valueLen, k->value, k->valueLen, resp)) return SW_INTERNAL;
+    Value kek, value;
+    if (!getValue(*wrapping, kek) || !getValue(*k, value) ||
+        !wrapKey(_crypto, kek.bytes, wrapping->valueLen, value.bytes, k->valueLen, resp)) {
+        return SW_INTERNAL;
+    }
     *respLen = k->valueLen + kWrapOverhead;
     return SW_OK;
 }
@@ -259,8 +311,10 @@ uint16_t SecretKeys::mac(const SecretKey &key, bool check, uint8_t algorithm, co
     if (expectedLen != (check ? macLen : 0)) return SW_WRONG_DATA;
     if (!approve(key, ApprovalRequest::Mac, _data, _dataLen)) return SW_CONDITIONS;
     uint8_t result[64];
-    if (!(cmac ? _crypto.cmac(key.value, key.valueLen, _data, _dataLen, result)
-               : _crypto.hmac(hash, key.value, key.valueLen, _data, _dataLen, result))) {
+    Value value;
+    if (!getValue(key, value) ||
+        !(cmac ? _crypto.cmac(value.bytes, key.valueLen, _data, _dataLen, result)
+               : _crypto.hmac(hash, value.bytes, key.valueLen, _data, _dataLen, result))) {
         return SW_INTERNAL;
     }
     uint16_t sw = SW_OK;
@@ -296,15 +350,17 @@ uint16_t SecretKeys::compute(uint8_t op, uint8_t algorithm, const uint8_t *data,
     if (!approve(*k, op == OP_ENCRYPT ? ApprovalRequest::Encrypt : ApprovalRequest::Decrypt, text, inputLen)) {
         return SW_CONDITIONS;
     }
+    Value value;
+    if (!getValue(*k, value)) return SW_INTERNAL;
     if (op == OP_ENCRYPT) {
-        if (!_crypto.gcmEncrypt(k->value, k->valueLen, _data, ivLen, _data + ivLen, aadLen, text,
+        if (!_crypto.gcmEncrypt(value.bytes, k->valueLen, _data, ivLen, _data + ivLen, aadLen, text,
                                 inputLen, text + inputLen, tagLen)) {
             return SW_INTERNAL;
         }
         _resultLen = inputLen + tagLen;
     } else {
         const size_t n = inputLen - tagLen;
-        if (!_crypto.gcmDecrypt(k->value, k->valueLen, _data, ivLen, _data + ivLen, aadLen, text, n,
+        if (!_crypto.gcmDecrypt(value.bytes, k->valueLen, _data, ivLen, _data + ivLen, aadLen, text, n,
                                 text + n, tagLen)) {
             return SW_VERIFICATION_FAILED; // nothing of the plaintext is released
         }

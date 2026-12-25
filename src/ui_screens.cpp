@@ -119,12 +119,20 @@ void showPrompt(const hsm::ApprovalRequest &r, uint32_t timeoutMs) {
         case R::UnwrapKey: title = "Import using key?"; break;
         case R::DeleteKey: title = "Delete key?"; break;
         case R::ExportKey: title = "Export key?"; break;
+        case R::EncryptStorage:
+        case R::LockChipAndEncrypt: title = "Encrypt stored keys?"; break;
     }
     lv_label_set_text(promptTitle, title);
-    lv_label_set_text_fmt(promptKey, "%s %02u: %s", r.secretKey ? "Secret key" : "Key",
-                          (unsigned)r.keyId, r.keyName);
+    if (r.action == R::EncryptStorage || r.action == R::LockChipAndEncrypt) {
+        lv_label_set_text(promptKey, "Your keys, PIN and PUK stay the same.");
+    } else {
+        lv_label_set_text_fmt(promptKey, "%s %02u: %s", r.secretKey ? "Secret key" : "Key",
+                              (unsigned)r.keyId, r.keyName);
+    }
     lv_label_set_text(promptNote, r.action == R::DeleteKey ? "This cannot be undone."
                                   : r.action == R::ExportKey ? "Whoever has that key can read this one."
+                                  : r.action == R::LockChipAndEncrypt ? "This locks the board's security chip\nPERMANENTLY. It cannot be undone."
+                                  : r.action == R::EncryptStorage ? "Older firmware will not be able to read them."
                                   : r.wholeSession ? "Approving allows every use of this key\nuntil the PC logs out."
                                                    : "");
 

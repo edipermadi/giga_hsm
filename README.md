@@ -6,9 +6,11 @@ which needs the board's USB ID added once.
 
 Every use of a private key must be approved by touch on the Giga Display Shield.
 
-> **This is not a secure HSM.** Private keys are stored unencrypted in the STM32's
-> internal flash. Anyone with physical access can read them over the debug port or by
-> flashing other firmware. The PIN only protects against misuse over USB.
+> **This is not a certified HSM.** Until you [encrypt the stored keys](#encrypted-storage),
+> anyone with physical access can read them from the STM32's internal flash, and the PIN only
+> protects against misuse over USB. Afterwards a stolen board or a copy of its flash is of
+> little use without the PIN, but someone who can tamper with the board while you still use
+> it can get at the keys.
 
 ## What the card holds
 
@@ -34,6 +36,45 @@ OpenSC cannot generate or import key pairs on this card.
 
 It can also hold up to 16 AES and HMAC keys, which start out empty and need the project's own
 PKCS#11 module. See [AES and HMAC keys](#aes-and-hmac-keys).
+
+## Encrypted storage
+
+Private keys, AES keys and HMAC keys can be stored encrypted, using the ATECC608A security
+chip on the Giga R1. **This locks the chip for good.** It cannot be undone, and leaves the chip
+of little use to other projects. Your keys, certificates, PIN and PUK stay the same.
+
+    opensc-tool -s 80:21:00:00      # then tap Approve on the display
+
+Until then the display says "ready, but keys are not encrypted". If the power fails halfway,
+nothing is lost. When the display says "log in to finish encrypting the keys", do that;
+otherwise run the command again.
+
+**Choose an 8-digit PIN and a PUK that is hard to guess first.** Either one opens the storage,
+and the defaults are the first thing anyone would try.
+
+How it works: the keys are encrypted with a random master key (AES-256-GCM), which is itself
+stored encrypted under the PIN and under the PUK. Turning a PIN into a key takes 17 operations
+in the security chip, whose secrets cannot be read out. The master key is in RAM only while
+someone is logged in, and a private key only while it is being used.
+
+| Situation | What protects the keys |
+|---|---|
+| Someone copies the flash | Useless without this board's security chip |
+| Someone steals the board | Every guess has to go through the chip, and the chip stops for good after 2,097,151 PIN or PUK checks. That is 2% of all 8-digit PINs, **but every 6-digit PIN** |
+| Someone reads the board's RAM while you are logged in | Nothing |
+| Someone changes the firmware, or taps the wires to the chip, before you log in | Nothing |
+
+Things to know:
+
+- **Do not go back to firmware from before this feature.** It cannot read encrypted keys, and
+  creates new ones in their place.
+- If the board or the security chip breaks, the keys are gone. Only AES and HMAC keys
+  [created with `--extractable`](#backing-up-keys-and-moving-them-to-another-board) can be backed up.
+- Your own logins count towards the chip's limit too. At 100 a day it lasts more than 50 years.
+  Sending a character over the serial port shows how many are used.
+- Certificates, public keys, key names and the number of PIN attempts left are not encrypted.
+- The chip is locked with its factory configuration. The secrets are in slots 4 and 7. Slots
+  0-2 and 8-14 stay usable for other sketches.
 
 ## Touch approval
 
@@ -71,7 +112,7 @@ Use `build.sh`, not the IDE's build button: it selects the project's own LVGL se
 (`src/giga_lv_conf.h`). Tested with LVGL 9.6.0 and Giga core 4.6.0.
 
 Use the port shown by `arduino-cli board list`. If the upload cannot find the board,
-double-press RST to start the bootloader. Uploading new firmware keeps the keys.
+double-press RST to start the bootloader. Uploading newer firmware keeps the keys.
 
 The keys live in `0x08160000`-`0x081FFFFF`. Keep the default flash split (2MB M7), because
 an M4 sketch would overwrite them.
@@ -164,3 +205,8 @@ A refused request returns `CKR_FUNCTION_REJECTED`.
     # AES and HMAC keys on the board (24 taps)
     g++ -std=c++17 test/module_check.cpp -lcrypto -ldl -o build/module_check
     build/module_check build/giga-hsm-pkcs11.so 123456
+
+The host tests include power cuts at every step of encrypting the keys, with a simulated flash
+and security chip. To try that on a board without locking its chip, build with
+`EXTRA_FLAGS=-DGIGA_HSM_SIMULATED_CHIP`. **That build protects nothing, and the normal firmware
+cannot open keys that it encrypted**, so use it only on a board whose keys you can lose.

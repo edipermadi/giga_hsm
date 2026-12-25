@@ -20,12 +20,17 @@ using Bytes = std::vector<uint8_t>;
         }                                                        \
     } while (0)
 static int checks, failures;
+// Whether to run on a board whose security chip is set up
+static bool sealed;
 
 struct Rig {
     HostCrypto crypto;
     MemStore store;
     HostApprover approver;
-    hsm::PivCard card{crypto, store, approver};
+    PowerCut power;
+    SimAtecc simulated{power};
+    hsm::Atecc chip{simulated};
+    hsm::PivCard card{crypto, store, approver, chip};
     hsm::CcidReader reader{card};
 
     Bytes ccid(uint8_t type, const Bytes &data = {}, uint8_t slot = 0) {
@@ -51,8 +56,12 @@ struct Rig {
             cmd = {0x00, 0xC0, 0x00, 0x00, (uint8_t)sw};
         }
     }
+    Rig() {
+        if (sealed) simulated.lockWith(0x42);
+    }
     void start() {
         CHECK(card.begin());
+        CHECK(card.protection() == (sealed ? hsm::PivCard::Protection::Full : hsm::PivCard::Protection::None));
         CHECK(ccid(0x62)[7] == 0);
     }
 };
@@ -309,6 +318,7 @@ static void testExtraKeys() {
     CHECK(genAuth(r, 0x14, 0x82, 0x81, digest, &o) == 0x9000);
     for (X509 *cert : x) X509_free(cert);
 
+    if (sealed) return; // new keys cannot be encrypted before the PIN is known
     // An upgrade adds the keys and leaves the existing state alone.
     const hsm::CardState before = r.store.saved;
     const int saves = r.store.saves;
@@ -405,7 +415,8 @@ static void testSecretKeys() {
         const Bytes head = cat(Bytes(12, 9), str("aad..")), text(n, 0x33), param = {12, 0, 0, 0, 5, 16};
         Bytes want = cat(text, Bytes(16));
         r.crypto.gcmEncrypt(ak.value, 32, head.data(), 12, head.data() + 12, 5, want.data(), n, want.data() + n, 16);
-        CHECK(compute(r, 3, aes, param, cat(head, text), &o) == 0x9000 && o == want);
+        CHECK(compute(r, 3, aes, param, cat(head, text), &o) == 0x9000 && (sealed || o == want));
+        want = o;
         CHECK(r.approver.last.action == R::Encrypt);
         CHECK(compute(r, 4, aes, param, cat(head, want), &o) == 0x9000 && o == text);
         CHECK(r.approver.last.action == R::Decrypt);
@@ -572,7 +583,7 @@ static void testMacsAndWrapping() {
     CHECK(secret(r, 0x1C, 0, cat(cat(kek, attributes(1, 32, 0, "copy")), w32), &copy) == 0x9000);
     CHECK(r.approver.last.action == R::UnwrapKey && r.approver.last.keyId == 3);
     const hsm::SecretKey &made = r.store.secrets.keys[5];
-    CHECK(!memcmp(made.value, d32.data(), 32) && made.flags == hsm::SecretKey::Imported);
+    CHECK(!memcmp(made.value, d32.data(), 32) == !sealed && made.flags == hsm::SecretKey::Imported);
     Bytes bad = w32;
     bad[39] ^= 1;
     CHECK(secret(r, 0x1C, 0, cat(cat(kek, attributes(1, 32, 0, "bad")), bad)) == 0x6300);
@@ -583,7 +594,7 @@ static void testMacsAndWrapping() {
     CHECK(secret(r, 0x12, 0, attributes(2, 64, 4, "big"), &big) == 0x9000);
     CHECK(secret(r, 0x1B, 0, cat(kek, big), &o) == 0x9000 && o.size() == 72);
     CHECK(secret(r, 0x1C, 0, cat(cat(kek, attributes(2, 64, 4, "12345678901234567890123456789012")), o)) == 0x9000);
-    CHECK(!memcmp(r.store.secrets.keys[6].value, r.store.secrets.keys[7].value, 64));
+    CHECK(!memcmp(r.store.secrets.keys[6].value, r.store.secrets.keys[7].value, 64) == !sealed);
 }
 
 static void testPins() {
@@ -610,7 +621,7 @@ static void testPins() {
 
     for (int i = 0; i < 3; i++) r.apdu(verify("000000"));
     CHECK(r.apdu(verify("654321")) == 0x6983);
-    hsm::PivCard rebooted(r.crypto, r.store, r.approver);
+    hsm::PivCard rebooted(r.crypto, r.store, r.approver, r.chip);
     CHECK(rebooted.begin());
     uint8_t out[hsm::PivCard::kMaxResponse];
     Bytes v = verify("654321");
@@ -651,7 +662,7 @@ static void testMalformed() {
                            {0x80, 0x17, 3, 0, 10, 0, 0, 0, 1, 12, 0, 0, 0, 0, 16}, {0x80, 0x18, 0, 0, 0}, {0x80, 0x1B, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0, 2},
                            cat({0x80, 0x1C, 0, 0, 35, 0, 0, 0, 1, 1, 16, 0, 1, 1, 1, 1}, Bytes(24, 7)),
                            cat({0x80, 0x20, 0, 0x80, 8}, pin("123456")), rsaPart, rsaEnd, signCmd(0x82, Bytes(48, 1)), signCmd(0x9A, Bytes(32, 1)), signCmd(0x9D, Bytes(32, 1)), verify("123456"),
-                           {0, 0xCB, 0x3F, 0xFF, 5, 0x5C, 3, 0x5F, 0xC1, 5, 0}, {0, 0xC0, 0, 0, 0}};
+                           {0x80, 0x21, 0, 0}, {0, 0xCB, 0x3F, 0xFF, 5, 0x5C, 3, 0x5F, 0xC1, 5, 0}, {0, 0xC0, 0, 0, 0}};
     for (int i = 0; i < 100000; i++) {
         Bytes c = seeds[rand() % (sizeof(seeds) / sizeof(seeds[0]))];
         for (int n = rand() % 4; n; n--) c[rand() % c.size()] = (uint8_t)rand();
@@ -665,7 +676,8 @@ static void testMalformed() {
     }
 }
 
-int main() {
+int main(int argc, char **argv) {
+    sealed = argc > 1 && !strcmp(argv[1], "sealed");
     testCcid();
     testSelectAndCerts();
     testSigning();
@@ -676,6 +688,6 @@ int main() {
     testMacsAndWrapping();
     testPins();
     testMalformed();
-    printf("%d checks, %d failures\n", checks, failures);
+    printf("%s: %d checks, %d failures\n", sealed ? "encrypted storage" : "plain storage", checks, failures);
     return failures != 0;
 }

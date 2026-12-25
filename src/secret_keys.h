@@ -25,7 +25,9 @@
 //   op 3 ENCRYPT:  input = IV, AAD, plaintext; parameters = IV length (1), AAD length (4), tag length (1)
 //   op 4 DECRYPT:  the same with ciphertext and tag
 #pragma once
+#include "card_util.h"
 #include "hsm_types.h"
+#include "key_vault.h"
 
 namespace hsm {
 
@@ -34,10 +36,14 @@ public:
     static constexpr size_t kMaxData = 32 * 1024; // of one operation, all input together
     static constexpr size_t kMaxResponse = 256;
 
-    SecretKeys(Crypto &crypto, Store &store, Approver &approver);
+    SecretKeys(Crypto &crypto, Store &store, Approver &approver, KeyVault &vault);
 
-    // Loads the keys belonging to this card. Having none is normal.
-    void begin(const uint8_t guid[16]);
+    // Loads the keys belonging to this card. Having none is normal. With `sealed`,
+    // new keys are encrypted.
+    void begin(const uint8_t guid[16], bool sealed);
+    bool sealed() const { return _seals.scheme == kSchemeSealed; }
+    // Encrypts keys from before encryption was set up. The vault must be open.
+    bool seal(Progress progress);
     // Ends the PIN session: forgets data in progress and session approvals.
     void endSession();
 
@@ -45,6 +51,14 @@ public:
                      bool loggedIn, Progress progress, uint8_t *resp, size_t *respLen);
 
 private:
+    // Room for one key in the clear, erased after use.
+    struct Value {
+        uint8_t bytes[kMaxSecretLen];
+        Value() : bytes() {}
+        ~Value() { secureZero(bytes, sizeof(bytes)); }
+    };
+    bool getValue(const SecretKey &key, Value &out);
+    bool sealValue(SecretKey &key, Seal &seal);
     SecretKey *find(const uint8_t *serial);
     enum Source { Generate, Import, Unwrap };
     bool approve(const SecretKey &key, ApprovalRequest::Action action, const uint8_t *data, size_t len,
@@ -63,7 +77,9 @@ private:
     Crypto &_crypto;
     Store &_store;
     Approver &_approver;
+    KeyVault &_vault;
     SecretTable _table;
+    SecretSeals _seals;
     uint32_t _approved; // bit per slot: approved for the rest of the PIN session
     bool _collecting;
     size_t _dataLen;

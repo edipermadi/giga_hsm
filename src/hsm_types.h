@@ -90,6 +90,36 @@ struct SecretTable {
     SecretKey keys[kNumSecrets];
 };
 
+// How private and secret values are stored. Encrypted ones stay encrypted in RAM
+// too, except while they are being used.
+enum : uint32_t { kSchemePlain = 0, kSchemeSealed = 1 };
+
+// Goes with a value encrypted in place with AES-256-GCM.
+struct Seal {
+    uint8_t iv[12];
+    uint8_t tag[16];
+};
+
+// With kSchemeSealed, pinHash and pukHash hold the master key instead, encrypted
+// with a key that takes the PIN or PUK and the security chip to compute.
+struct CardSeals {
+    uint32_t scheme;
+    uint32_t rounds; // security chip operations for one PIN check
+    uint32_t generation; // changes with the PIN and PUK; the store erases records of older ones
+    Seal pin, puk;
+    Seal keys[kNumKeys];
+};
+
+struct ExtraSeals {
+    uint32_t scheme;
+    Seal sign384, ecdh384, rsa;
+};
+
+struct SecretSeals {
+    uint32_t scheme;
+    Seal keys[kNumSecrets];
+};
+
 // Called often during slow operations, to keep USB and the display alive.
 typedef void (*Progress)();
 
@@ -142,6 +172,8 @@ struct ApprovalRequest {
         Mac, Encrypt, Decrypt, UnwrapKey, // data: SHA-256 of the input
         DeleteKey,                        // no data
         ExportKey,                        // no data; otherKey is the wrapping key
+        EncryptStorage,                   // no key, no data
+        LockChipAndEncrypt,               // the same, and permanently locks the security chip
     };
     uint8_t keyId; // PKCS#11 ID, or the slot number of a secret key
     const char *keyName;
@@ -161,16 +193,39 @@ public:
     virtual bool approve(const ApprovalRequest &request) = 0;
 };
 
+// A chip holding secrets that cannot be read out.
+class SecureElement {
+public:
+    virtual ~SecureElement() {}
+    enum class State {
+        Missing,  // or not answering
+        Unset,    // factory state
+        HalfSet,  // setUp() was interrupted and can be repeated
+        Ready,
+        Unusable, // set up for something else
+    };
+    virtual State state() = 0;
+    // Creates the secrets and locks the chip. PERMANENT: this can never be undone.
+    virtual bool setUp(Crypto &crypto) = 0;
+    // Whether a Ready chip really holds secrets, rather than blank memory.
+    virtual bool hasSecrets(Crypto &crypto) = 0;
+    // A keyed hash of `in`. The counted secret stops working for good after about
+    // two million uses, which limits how many PINs can ever be tried.
+    virtual bool mac(bool counted, const uint8_t in[32], uint8_t out[32]) = 0;
+};
+
+// Seals belong to the keys saved with them. A plain scheme is stored in the
+// format of firmware from before encryption.
 class Store {
 public:
     virtual ~Store() {}
-    virtual bool load(CardState &state) = 0; // false when nothing valid is stored
-    virtual bool save(const CardState &state) = 0;
-    virtual bool loadExtra(ExtraKeys &keys) = 0;
-    virtual bool saveExtra(const ExtraKeys &keys) = 0;
-    virtual bool loadSecrets(SecretTable &keys) = 0;
+    virtual bool load(CardState &state, CardSeals &seals) = 0; // false when nothing valid is stored
+    virtual bool save(const CardState &state, const CardSeals &seals) = 0;
+    virtual bool loadExtra(ExtraKeys &keys, ExtraSeals &seals) = 0;
+    virtual bool saveExtra(const ExtraKeys &keys, const ExtraSeals &seals) = 0;
+    virtual bool loadSecrets(SecretTable &keys, SecretSeals &seals) = 0;
     // Also destroys the previous copy, so that deleted keys are really gone.
-    virtual bool saveSecrets(const SecretTable &keys, Progress progress) = 0;
+    virtual bool saveSecrets(const SecretTable &keys, const SecretSeals &seals, Progress progress) = 0;
     virtual bool wipe(Progress progress) = 0; // destroy every stored copy of everything
 };
 
