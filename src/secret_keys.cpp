@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "card_util.h"
+#include "key_wrap.h"
 
 namespace hsm {
 namespace {
@@ -20,8 +21,16 @@ void put32(uint8_t *p, uint32_t v) {
 }
 
 bool validLength(uint8_t type, size_t len) {
-    if (type == SecretKey::Aes) return len == 16 || len == 24 || len == 32;
-    return type == SecretKey::Hmac && len >= 16 && len <= kMaxSecretLen;
+    if (type == SecretKey::Hmac) return len >= 16 && len <= kMaxSecretLen;
+    return type >= SecretKey::AesGcm && type <= SecretKey::AesWrap && (len == 16 || len == 24 || len == 32);
+}
+
+// Labels come from the PC, so show only what the font has.
+void printable(const SecretKey &key, char out[kMaxLabelLen + 1]) {
+    for (size_t i = 0; i < key.labelLen; i++) {
+        out[i] = key.label[i] >= 0x20 && key.label[i] < 0x7F ? (char)key.label[i] : '?';
+    }
+    out[key.labelLen] = '\0';
 }
 
 } // namespace
@@ -52,7 +61,7 @@ void SecretKeys::clearData() {
 uint16_t SecretKeys::process(uint8_t ins, uint8_t p1, uint8_t p2, const uint8_t *data, size_t len,
                              bool loggedIn, Progress progress, uint8_t *resp, size_t *respLen) {
     if (ins == 0x10) {
-        resp[0] = 1;
+        resp[0] = 2;
         resp[1] = kNumSecrets;
         put32(resp + 2, kMaxData);
         *respLen = 6;
@@ -69,12 +78,12 @@ uint16_t SecretKeys::process(uint8_t ins, uint8_t p1, uint8_t p2, const uint8_t 
         *respLen = 8;
         return SW_OK;
     }
-    if (ins < 0x11 || ins > 0x18) return SW_INS_UNSUPPORTED;
+    if (ins < 0x11 || ins > 0x1C) return SW_INS_UNSUPPORTED;
     if (!loggedIn) return SW_SECURITY_STATUS;
     switch (ins) {
         case 0x11: return getKey(p1, resp, respLen);
-        case 0x12: return create(data, len, false, progress, resp, respLen);
-        case 0x13: return create(data, len, true, progress, resp, respLen);
+        case 0x12: return create(data, len, Generate, progress, resp, respLen);
+        case 0x13: return create(data, len, Import, progress, resp, respLen);
         case 0x14: return remove(data, len, progress);
         case 0x15:
             clearData();
@@ -92,10 +101,12 @@ uint16_t SecretKeys::process(uint8_t ins, uint8_t p1, uint8_t p2, const uint8_t 
         case 0x17: {
             if (!_collecting) return SW_CONDITIONS;
             _collecting = false;
-            const uint16_t sw = compute(p1, data, len, resp, respLen);
+            const uint16_t sw = compute(p1, p2, data, len, resp, respLen);
             if (_resultLen == 0) clearData();
             return sw;
         }
+        case 0x1B: return wrap(data, len, resp, respLen);
+        case 0x1C: return create(data, len, Unwrap, progress, resp, respLen);
         default: return read((size_t)p1 << 8 | p2, resp, respLen);
     }
 }
@@ -109,25 +120,23 @@ SecretKey *SecretKeys::find(const uint8_t *serial) {
 }
 
 bool SecretKeys::approve(const SecretKey &key, ApprovalRequest::Action action, const uint8_t *data,
-                         size_t len) {
+                         size_t len, const SecretKey *other) {
     const size_t slot = (size_t)(&key - _table.keys);
-    const bool deleting = action == ApprovalRequest::DeleteKey;
-    const bool wholeSession = (key.flags & SecretKey::TouchOncePerSession) && !deleting;
+    const bool alwaysAsk = action == ApprovalRequest::DeleteKey || action == ApprovalRequest::ExportKey;
+    const bool wholeSession = (key.flags & SecretKey::TouchOncePerSession) && !alwaysAsk;
     if (wholeSession && (_approved >> slot & 1)) return true;
 
-    // The label comes from the PC, so show only what the font has.
-    char label[kMaxLabelLen + 1];
-    for (size_t i = 0; i < key.labelLen; i++) {
-        label[i] = key.label[i] >= 0x20 && key.label[i] < 0x7F ? (char)key.label[i] : '?';
-    }
-    label[key.labelLen] = '\0';
-
+    char label[kMaxLabelLen + 1], otherLabel[kMaxLabelLen + 1] = "";
+    printable(key, label);
     uint8_t digest[32];
-    ApprovalRequest request = {(uint8_t)(slot + 1), label, action, digest, sizeof(digest), true, wholeSession};
-    if (deleting) {
-        request.dataLen = 0;
-    } else if (!_crypto.sha256(data, len, digest)) {
-        return false;
+    ApprovalRequest request = {(uint8_t)(slot + 1), label, action, digest, 0, true, wholeSession, 0, otherLabel};
+    if (other) {
+        printable(*other, otherLabel);
+        request.otherKeyId = (uint8_t)(other - _table.keys + 1);
+    }
+    if (!alwaysAsk) {
+        if (!_crypto.sha256(data, len, digest)) return false;
+        request.dataLen = sizeof(digest);
     }
     if (!_approver.approve(request)) return false;
     if (wholeSession) _approved |= 1u << slot;
@@ -153,31 +162,47 @@ uint16_t SecretKeys::getKey(uint8_t slot, uint8_t *resp, size_t *respLen) {
     return SW_OK;
 }
 
-uint16_t SecretKeys::create(const uint8_t *data, size_t len, bool import, Progress progress,
+uint16_t SecretKeys::create(const uint8_t *data, size_t len, Source source, Progress progress,
                             uint8_t *resp, size_t *respLen) {
+    const SecretKey *wrapping = nullptr;
+    if (source == Unwrap) {
+        if (len < 4) return SW_WRONG_DATA;
+        wrapping = find(data);
+        if (!wrapping) return SW_REF_NOT_FOUND;
+        if (wrapping->type != SecretKey::AesWrap) return SW_WRONG_DATA;
+        data += 4;
+        len -= 4;
+    }
     SecretKey k = {};
     if (len < 5) return SW_WRONG_DATA;
     k.type = data[0];
     k.valueLen = data[1];
     k.flags = data[2];
     k.idLen = data[3];
-    if (!validLength(k.type, k.valueLen) || (k.flags & ~SecretKey::TouchOncePerSession) ||
+    if (!validLength(k.type, k.valueLen) || (k.flags & ~(SecretKey::TouchOncePerSession | SecretKey::Exportable)) ||
+        ((source == Unwrap || (k.flags & SecretKey::Exportable)) && k.valueLen % 8 != 0) ||
         k.idLen > kMaxIdLen || len < 5u + k.idLen) {
         return SW_WRONG_DATA;
     }
     memcpy(k.id, data + 4, k.idLen);
     k.labelLen = data[4 + k.idLen];
     const size_t head = 5u + k.idLen + k.labelLen;
-    if (k.labelLen > kMaxLabelLen || len != head + (import ? k.valueLen : 0)) return SW_WRONG_DATA;
+    const size_t valueLen = source == Generate ? 0 : source == Import ? k.valueLen : k.valueLen + kWrapOverhead;
+    if (k.labelLen > kMaxLabelLen || len != head + valueLen) return SW_WRONG_DATA;
     memcpy(k.label, data + 5 + k.idLen, k.labelLen);
 
     size_t slot = 0;
     while (slot < kNumSecrets && _table.keys[slot].serial != 0) slot++;
     if (slot == kNumSecrets) return SW_NO_SPACE;
 
-    if (import) {
-        k.flags |= SecretKey::Imported;
+    if (source != Generate) k.flags |= SecretKey::Imported;
+    if (source == Import) {
         memcpy(k.value, data + head, k.valueLen);
+    } else if (source == Unwrap) {
+        if (!approve(*wrapping, ApprovalRequest::UnwrapKey, data + head, valueLen)) return SW_CONDITIONS;
+        if (!unwrapKey(_crypto, wrapping->value, wrapping->valueLen, data + head, k.valueLen, k.value)) {
+            return SW_VERIFICATION_FAILED;
+        }
     } else if (!_crypto.random(k.value, k.valueLen)) {
         return SW_INTERNAL;
     }
@@ -213,32 +238,53 @@ uint16_t SecretKeys::remove(const uint8_t *data, size_t len, Progress progress) 
     return saved ? SW_OK : SW_MEMORY_FAILURE;
 }
 
-uint16_t SecretKeys::compute(uint8_t op, const uint8_t *data, size_t len, uint8_t *resp,
-                             size_t *respLen) {
+uint16_t SecretKeys::wrap(const uint8_t *data, size_t len, uint8_t *resp, size_t *respLen) {
+    if (len != 8) return SW_WRONG_DATA;
+    const SecretKey *wrapping = find(data), *k = find(data + 4);
+    if (!wrapping || !k) return SW_REF_NOT_FOUND;
+    if (wrapping->type != SecretKey::AesWrap || !(k->flags & SecretKey::Exportable)) return SW_WRONG_DATA;
+    if (!approve(*k, ApprovalRequest::ExportKey, nullptr, 0, wrapping)) return SW_CONDITIONS;
+    if (!wrapKey(_crypto, wrapping->value, wrapping->valueLen, k->value, k->valueLen, resp)) return SW_INTERNAL;
+    *respLen = k->valueLen + kWrapOverhead;
+    return SW_OK;
+}
+
+uint16_t SecretKeys::mac(const SecretKey &key, bool check, uint8_t algorithm, const uint8_t *expected,
+                         size_t expectedLen, uint8_t *resp, size_t *respLen) {
+    const bool cmac = key.type == SecretKey::AesCmac;
+    if (!cmac && key.type != SecretKey::Hmac) return SW_WRONG_DATA;
+    if (algorithm > (cmac ? 0 : 2)) return SW_WRONG_P1P2;
+    const Crypto::Hash hash = (Crypto::Hash)algorithm;
+    const size_t macLen = cmac ? 16 : Crypto::hashLen(hash);
+    if (expectedLen != (check ? macLen : 0)) return SW_WRONG_DATA;
+    if (!approve(key, ApprovalRequest::Mac, _data, _dataLen)) return SW_CONDITIONS;
+    uint8_t result[64];
+    if (!(cmac ? _crypto.cmac(key.value, key.valueLen, _data, _dataLen, result)
+               : _crypto.hmac(hash, key.value, key.valueLen, _data, _dataLen, result))) {
+        return SW_INTERNAL;
+    }
+    uint16_t sw = SW_OK;
+    if (!check) {
+        memcpy(resp, result, macLen);
+        *respLen = macLen;
+    } else if (!equalConstantTime(result, expected, macLen)) {
+        sw = SW_VERIFICATION_FAILED;
+    }
+    secureZero(result, sizeof(result));
+    return sw;
+}
+
+uint16_t SecretKeys::compute(uint8_t op, uint8_t algorithm, const uint8_t *data, size_t len,
+                             uint8_t *resp, size_t *respLen) {
     if (len < 4) return SW_WRONG_DATA;
     const SecretKey *k = find(data);
     if (!k) return SW_REF_NOT_FOUND;
     const uint8_t *param = data + 4;
     len -= 4;
 
-    if (op == OP_MAC || op == OP_CHECK) {
-        if (k->type != SecretKey::Hmac || len != (op == OP_CHECK ? 32 : 0)) return SW_WRONG_DATA;
-        if (!approve(*k, ApprovalRequest::Mac, _data, _dataLen)) return SW_CONDITIONS;
-        uint8_t mac[32];
-        if (!_crypto.hmacSha256(k->value, k->valueLen, _data, _dataLen, mac)) return SW_INTERNAL;
-        uint16_t sw = SW_OK;
-        if (op == OP_MAC) {
-            memcpy(resp, mac, sizeof(mac));
-            *respLen = sizeof(mac);
-        } else if (!equalConstantTime(mac, param, sizeof(mac))) {
-            sw = SW_VERIFICATION_FAILED;
-        }
-        secureZero(mac, sizeof(mac));
-        return sw;
-    }
-
-    if (op != OP_ENCRYPT && op != OP_DECRYPT) return SW_WRONG_P1P2;
-    if (k->type != SecretKey::Aes || len != 6) return SW_WRONG_DATA;
+    if (op == OP_MAC || op == OP_CHECK) return mac(*k, op == OP_CHECK, algorithm, param, len, resp, respLen);
+    if ((op != OP_ENCRYPT && op != OP_DECRYPT) || algorithm != 0) return SW_WRONG_P1P2;
+    if (k->type != SecretKey::AesGcm || len != 6) return SW_WRONG_DATA;
     const size_t ivLen = param[0], aadLen = get32(param + 1), tagLen = param[5];
     const size_t fixed = ivLen + (op == OP_DECRYPT ? tagLen : 0);
     if (ivLen < 12 || ivLen > 64 || tagLen < 12 || tagLen > 16 || fixed > _dataLen ||

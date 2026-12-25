@@ -5,7 +5,9 @@
 #include <mbed.h>
 
 #include "hal/trng_api.h"
+#include "mbedtls/aes.h"
 #include "mbedtls/asn1write.h"
+#include "mbedtls/cmac.h"
 #include "mbedtls/ctr_drbg.h"
 #include "mbedtls/ecdh.h"
 #include "mbedtls/ecdsa.h"
@@ -155,9 +157,29 @@ bool MbedCrypto::rsaPrivate(const uint8_t primes[hsm::kRsaLen], const uint8_t mo
     return ok;
 }
 
-bool MbedCrypto::hmacSha256(const uint8_t *key, size_t keyLen, const uint8_t *in, size_t len,
-                            uint8_t out[32]) {
-    return mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), key, keyLen, in, len, out) == 0;
+bool MbedCrypto::hmac(Hash hash, const uint8_t *key, size_t keyLen, const uint8_t *in, size_t len,
+                      uint8_t *out) {
+    const mbedtls_md_type_t type = hash == Hash::Sha256   ? MBEDTLS_MD_SHA256
+                                   : hash == Hash::Sha384 ? MBEDTLS_MD_SHA384
+                                                          : MBEDTLS_MD_SHA512;
+    return mbedtls_md_hmac(mbedtls_md_info_from_type(type), key, keyLen, in, len, out) == 0;
+}
+
+bool MbedCrypto::cmac(const uint8_t *key, size_t keyLen, const uint8_t *in, size_t len, uint8_t out[16]) {
+    const mbedtls_cipher_info_t *aes =
+        mbedtls_cipher_info_from_values(MBEDTLS_CIPHER_ID_AES, (int)keyLen * 8, MBEDTLS_MODE_ECB);
+    return aes && mbedtls_cipher_cmac(aes, key, keyLen * 8, in, len, out) == 0;
+}
+
+bool MbedCrypto::aesBlock(bool encrypt, const uint8_t *key, size_t keyLen, const uint8_t in[16],
+                          uint8_t out[16]) {
+    mbedtls_aes_context aes;
+    mbedtls_aes_init(&aes);
+    const unsigned bits = (unsigned)keyLen * 8;
+    const bool ok = (encrypt ? mbedtls_aes_setkey_enc(&aes, key, bits) : mbedtls_aes_setkey_dec(&aes, key, bits)) == 0 &&
+                    mbedtls_aes_crypt_ecb(&aes, encrypt ? MBEDTLS_AES_ENCRYPT : MBEDTLS_AES_DECRYPT, in, out) == 0;
+    mbedtls_aes_free(&aes);
+    return ok;
 }
 
 bool MbedCrypto::gcmEncrypt(const uint8_t *key, size_t keyLen, const uint8_t *iv, size_t ivLen,

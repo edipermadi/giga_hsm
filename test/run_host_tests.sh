@@ -5,7 +5,7 @@ set -eu
 cd "$(dirname "$0")/.."
 B=$(mktemp -d)
 trap 'rm -rf "$B"' EXIT
-SRC="src/piv_card.cpp src/secret_keys.cpp src/ccid.cpp src/der_cert.cpp"
+SRC="src/piv_card.cpp src/secret_keys.cpp src/key_wrap.cpp src/ccid.cpp src/der_cert.cpp"
 FLAGS="-std=c++14 -O1 -g -Wall -Wextra"
 g++ $FLAGS -fsanitize=address,undefined -fno-sanitize-recover test/host/test_card.cpp $SRC -lcrypto -o "$B/unit" &
 unit=$!

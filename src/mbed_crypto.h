@@ -17,8 +17,11 @@ public:
                      hsm::Progress progress) override;
     bool rsaPrivate(const uint8_t primes[hsm::kRsaLen], const uint8_t modulus[hsm::kRsaLen],
                     const uint8_t in[hsm::kRsaLen], uint8_t out[hsm::kRsaLen]) override;
-    bool hmacSha256(const uint8_t *key, size_t keyLen, const uint8_t *in, size_t len,
-                    uint8_t out[32]) override;
+    bool hmac(Hash hash, const uint8_t *key, size_t keyLen, const uint8_t *in, size_t len,
+              uint8_t *out) override;
+    bool cmac(const uint8_t *key, size_t keyLen, const uint8_t *in, size_t len, uint8_t out[16]) override;
+    bool aesBlock(bool encrypt, const uint8_t *key, size_t keyLen, const uint8_t in[16],
+                  uint8_t out[16]) override;
     bool gcmEncrypt(const uint8_t *key, size_t keyLen, const uint8_t *iv, size_t ivLen,
                     const uint8_t *aad, size_t aadLen, uint8_t *text, size_t len, uint8_t *tag,
                     size_t tagLen) override;

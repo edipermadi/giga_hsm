@@ -10,16 +10,18 @@
 //   14 DELETE      -      serial (4)                            -
 //   15 START       -      -                                     -
 //   16 APPEND      -      part of the input                     -
-//   17 COMPUTE     op     serial (4), parameters                MAC, or result length (4)
+//   17 COMPUTE     op, P2 serial (4), parameters                MAC, or result length (4)
 //   18 READ        P1P2 = block number                          256 bytes of the result
 //   19 RANDOM      -, P2 = length                               random bytes
 //   1A TOKEN ID    -      -                                     first 8 bytes of the card's GUID
+//   1B WRAP        -      wrapping serial (4), serial (4)       value wrapped with AES-KW
+//   1C UNWRAP      -      wrapping serial (4), attributes, wrapped value   serial (4)
 //   20 VERIFY      as in PIV, but with a login state of its own
 //
 // Attributes are: type, value length, flags, ID length, ID, label length, label.
 // Numbers are big-endian. COMPUTE works on the bytes collected by APPEND:
-//   op 1 MAC:      input = message
-//   op 2 CHECK:    input = message; parameters = expected MAC (32)
+//   op 1 MAC:      input = message; P2 = 0, 1 or 2 for HMAC-SHA256, 384 or 512, and 0 for CMAC
+//   op 2 CHECK:    the same; parameters = expected MAC
 //   op 3 ENCRYPT:  input = IV, AAD, plaintext; parameters = IV length (1), AAD length (4), tag length (1)
 //   op 4 DECRYPT:  the same with ciphertext and tag
 #pragma once
@@ -44,13 +46,18 @@ public:
 
 private:
     SecretKey *find(const uint8_t *serial);
-    bool approve(const SecretKey &key, ApprovalRequest::Action action, const uint8_t *data, size_t len);
+    enum Source { Generate, Import, Unwrap };
+    bool approve(const SecretKey &key, ApprovalRequest::Action action, const uint8_t *data, size_t len,
+                 const SecretKey *other = nullptr);
     void clearData();
     uint16_t getKey(uint8_t slot, uint8_t *resp, size_t *respLen);
-    uint16_t create(const uint8_t *data, size_t len, bool import, Progress progress, uint8_t *resp,
+    uint16_t create(const uint8_t *data, size_t len, Source source, Progress progress, uint8_t *resp,
                     size_t *respLen);
     uint16_t remove(const uint8_t *data, size_t len, Progress progress);
-    uint16_t compute(uint8_t op, const uint8_t *data, size_t len, uint8_t *resp, size_t *respLen);
+    uint16_t wrap(const uint8_t *data, size_t len, uint8_t *resp, size_t *respLen);
+    uint16_t mac(const SecretKey &key, bool check, uint8_t algorithm, const uint8_t *expected,
+                 size_t expectedLen, uint8_t *resp, size_t *respLen);
+    uint16_t compute(uint8_t op, uint8_t algorithm, const uint8_t *data, size_t len, uint8_t *resp, size_t *respLen);
     uint16_t read(size_t block, uint8_t *resp, size_t *respLen);
 
     Crypto &_crypto;

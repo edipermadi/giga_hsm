@@ -558,7 +558,7 @@ uint16_t PivCard::generalAuthenticate(const Apdu &a, bool pinJustVerified) {
     if (!_pinVerified || (info.pinAlways && !pinJustVerified)) return SW_SECURITY_STATUS;
 
     const size_t fieldLen = info.alg == Algorithm::P256 ? kPrivLen : kPriv384Len;
-    ApprovalRequest request = {info.keyId, info.name, ApprovalRequest::Sign, input, inputLen, false, false};
+    ApprovalRequest request = {info.keyId, info.name, ApprovalRequest::Sign, input, inputLen, false, false, 0, ""};
     switch (info.use) {
         case Use::Sign:
             if (!input || inputLen == 0 || inputLen > fieldLen) return SW_WRONG_DATA;

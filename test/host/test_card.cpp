@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "../../src/ccid.h"
+#include "../../src/key_wrap.h"
 #include "host_platform.h"
 
 using Bytes = std::vector<uint8_t>;
@@ -329,12 +330,12 @@ static unsigned secret(Rig &r, uint8_t ins, uint8_t p1, const Bytes &data, Bytes
 static Bytes attributes(uint8_t type, uint8_t len, uint8_t flags, const char *label) {
     return cat({type, len, flags, 1, 0x42, (uint8_t)strlen(label)}, str(label));
 }
-static unsigned compute(Rig &r, uint8_t op, const Bytes &serial, const Bytes &param, const Bytes &input, Bytes *o) {
+static unsigned compute(Rig &r, uint8_t op, const Bytes &serial, const Bytes &param, const Bytes &input, Bytes *o, uint8_t p2 = 0) {
     CHECK(secret(r, 0x15, 0, {}) == 0x9000);
     for (size_t i = 0; i < input.size(); i += 255) {
         CHECK(secret(r, 0x16, 0, Bytes(input.begin() + i, input.begin() + std::min(i + 255, input.size()))) == 0x9000);
     }
-    unsigned sw = secret(r, 0x17, op, cat(serial, param), o);
+    unsigned sw = secret(r, 0x17, op, cat(serial, param), o, p2);
     if (sw != 0x9000 || op < 3) return sw;
     size_t len = (*o)[2] << 8 | (*o)[3];
     o->clear();
@@ -353,14 +354,14 @@ static void testSecretKeys() {
     r.start();
     const Bytes login = cat({0x80, 0x20, 0, 0x80, 8}, pin("123456"));
     Bytes o, mac, aes, once;
-    CHECK(secret(r, 0x10, 0, {}, &o) == 0x9000 && o == Bytes({1, 16, 0, 0, 0x80, 0}));
+    CHECK(secret(r, 0x10, 0, {}, &o) == 0x9000 && o == Bytes({2, 16, 0, 0, 0x80, 0}));
     CHECK(secret(r, 0x19, 0, {}, &o, 40) == 0x9000 && o.size() == 40);
 
     CHECK(secret(r, 0x1A, 0, {}, &o) == 0x9000 && o == Bytes(r.store.saved.guid, r.store.saved.guid + 8));
 
     // Logging in to PIV does not open these keys, nor the other way round.
     CHECK(r.apdu(verify("123456")) == 0x9000);
-    for (uint8_t ins = 0x11; ins <= 0x18; ins++) CHECK(secret(r, ins, 0, {}) == 0x6982);
+    for (uint8_t ins = 0x11; ins <= 0x1C; ins++) if (ins != 0x19 && ins != 0x1A) CHECK(secret(r, ins, 0, {}) == 0x6982);
     CHECK(r.apdu({0, 0x20, 0xFF, 0x80}) == 0x9000);
     CHECK(r.apdu(login) == 0x9000);
     CHECK(r.apdu(signCmd(0x9A, Bytes(32, 1))) == 0x6982);
@@ -375,7 +376,7 @@ static void testSecretKeys() {
     CHECK(secret(r, 0x12, 0, attributes(1, 17, 0, "x")) == 0x6A80);
     CHECK(secret(r, 0x12, 0, attributes(2, 15, 0, "x")) == 0x6A80);
     CHECK(secret(r, 0x12, 0, attributes(2, 65, 0, "x")) == 0x6A80);
-    CHECK(secret(r, 0x12, 0, attributes(3, 16, 0, "x")) == 0x6A80);
+    CHECK(secret(r, 0x12, 0, attributes(5, 16, 0, "x")) == 0x6A80);
     CHECK(secret(r, 0x12, 0, attributes(1, 16, 2, "x")) == 0x6A80);
     CHECK(secret(r, 0x12, 0, cat(attributes(1, 16, 0, "x"), {0})) == 0x6A80);
     CHECK(secret(r, 0x12, 0, attributes(1, 16, 0, "123456789012345678901234567890123")) == 0x6A80);
@@ -384,7 +385,7 @@ static void testSecretKeys() {
     // HMAC, with a tap every time
     for (size_t n : {0u, 1u, 255u, 256u, 1000u, 32768u}) {
         Bytes msg(n, 0x5C), want(32);
-        r.crypto.hmacSha256(hmacKey.data(), 32, msg.data(), n, want.data());
+        r.crypto.hmac(hsm::Crypto::Hash::Sha256, hmacKey.data(), 32, msg.data(), n, want.data());
         CHECK(compute(r, 1, mac, {}, msg, &o) == 0x9000 && o == want);
         CHECK(compute(r, 2, mac, want, msg, &o) == 0x9000);
         want[31] ^= 1;
@@ -483,6 +484,108 @@ static void testSecretKeys() {
     CHECK(r.apdu(login) == 0x9000 && secret(r, 0x11, 0, {}) == 0x6A88);
 }
 
+static Bytes unhex(const char *s) {
+    Bytes b;
+    for (; *s; s += 2) b.push_back((uint8_t)std::stoi(std::string(s, 2), nullptr, 16));
+    return b;
+}
+
+static void testMacsAndWrapping() {
+    using R = hsm::ApprovalRequest;
+    Rig r;
+    r.start();
+    Bytes o, big, mac, cmac, kek, once, plain, copy;
+    CHECK(r.apdu(cat({0x80, 0x20, 0, 0x80, 8}, pin("123456"))) == 0x9000);
+
+    // HMAC-SHA384 and 512: RFC 4231 test case 6 uses a key that is too long for
+    // us, so use its data with a shorter key and compare with OpenSSL.
+    const Bytes key(64, 0xAA), data = str("Test Using Larger Than Block-Size Key - Hash Key First");
+    CHECK(secret(r, 0x13, 0, cat(attributes(2, 64, 0, "mac"), key), &mac) == 0x9000);
+    for (uint8_t alg = 0; alg < 3; alg++) {
+        const auto h = (hsm::Crypto::Hash)alg;
+        Bytes want(hsm::Crypto::hashLen(h));
+        r.crypto.hmac(h, key.data(), 64, data.data(), data.size(), want.data());
+        CHECK(compute(r, 1, mac, {}, data, &o, alg) == 0x9000 && o == want);
+        CHECK(compute(r, 2, mac, want, data, &o, alg) == 0x9000);
+        CHECK(compute(r, 2, mac, want, data, &o, (alg + 1) % 3) == 0x6A80);
+        want.back() ^= 1;
+        CHECK(compute(r, 2, mac, want, data, &o, alg) == 0x6300);
+    }
+    CHECK(compute(r, 1, mac, {}, data, &o, 3) == 0x6A86);
+
+    // CMAC: RFC 4493 examples 1 to 4
+    const Bytes ck = unhex("2b7e151628aed2a6abf7158809cf4f3c");
+    const Bytes m = unhex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51"
+                          "30c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710");
+    CHECK(secret(r, 0x13, 0, cat(attributes(3, 16, 0, "cmac"), ck), &cmac) == 0x9000);
+    const struct { size_t len; const char *mac; } examples[] = {{0, "bb1d6929e95937287fa37d129b756746"},
+        {16, "070a16b46b4d4144f79bdd9dd04a287c"}, {40, "dfa66747de9ae63030ca32611497c827"}, {64, "51f0bebf7e3b9d92fc49741779363cfe"}};
+    for (const auto &e : examples) {
+        const Bytes in(m.begin(), m.begin() + e.len);
+        CHECK(compute(r, 1, cmac, {}, in, &o) == 0x9000 && o == unhex(e.mac));
+        CHECK(compute(r, 2, cmac, unhex(e.mac), in, &o) == 0x9000);
+    }
+    CHECK(compute(r, 1, cmac, {}, m, &o, 1) == 0x6A86);
+    CHECK(compute(r, 3, cmac, {12, 0, 0, 0, 0, 16}, Bytes(20), &o) == 0x6A80); // one job per key
+
+    // Key wrap: RFC 3394 sections 4.1 and 4.6
+    uint8_t out[72], back[64];
+    const Bytes k16 = unhex("000102030405060708090a0b0c0d0e0f"), k32 = unhex("000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F");
+    const Bytes d32 = unhex("00112233445566778899AABBCCDDEEFF000102030405060708090A0B0C0D0E0F");
+    const Bytes w16 = unhex("1FA68B0A8112B447AEF34BD8FB5A7B829D3E862371D2CFE5");
+    const Bytes w32 = unhex("28C9F404C4B810F4CBCCB35CFB87F8263F5786E2D80ED326CBC7F0E71A99F43BFB988B9B7A02DD21");
+    CHECK(hsm::wrapKey(r.crypto, k16.data(), 16, d32.data(), 16, out) && !memcmp(out, w16.data(), 24));
+    CHECK(hsm::wrapKey(r.crypto, k32.data(), 32, d32.data(), 32, out) && !memcmp(out, w32.data(), 40));
+    CHECK(hsm::unwrapKey(r.crypto, k32.data(), 32, w32.data(), 32, back) && !memcmp(back, d32.data(), 32));
+    CHECK(!hsm::wrapKey(r.crypto, k32.data(), 32, d32.data(), 20, out));
+    for (size_t i = 0; i < w32.size(); i++) {
+        Bytes bad = w32;
+        bad[i] ^= 0x10;
+        CHECK(!hsm::unwrapKey(r.crypto, k32.data(), 32, bad.data(), 32, back));
+        CHECK(Bytes(back, back + 32) == Bytes(32));
+    }
+
+    // The same through the card
+    CHECK(secret(r, 0x13, 0, cat(attributes(4, 32, 0, "kek"), k32), &kek) == 0x9000);
+    CHECK(secret(r, 0x13, 0, cat(attributes(1, 32, 5, "once"), d32), &once) == 0x9000);
+    CHECK(secret(r, 0x13, 0, cat(attributes(1, 32, 0, "plain"), d32), &plain) == 0x9000);
+    CHECK(secret(r, 0x12, 0, attributes(2, 20, 4, "odd")) == 0x6A80); // could never be wrapped
+    int calls = r.approver.calls;
+    CHECK(secret(r, 0x1B, 0, cat(kek, plain), &o) == 0x6A80); // not exportable
+    CHECK(secret(r, 0x1B, 0, cat(plain, once), &o) == 0x6A80); // not a wrapping key
+    CHECK(secret(r, 0x1B, 0, cat(cmac, once), &o) == 0x6A80);
+    CHECK(secret(r, 0x1B, 0, cat(kek, {0, 0, 0, 0}), &o) == 0x6A88);
+    CHECK(secret(r, 0x1B, 0, kek, &o) == 0x6A80);
+    CHECK(compute(r, 3, kek, {12, 0, 0, 0, 0, 16}, Bytes(20), &o) == 0x6A80);
+    CHECK(compute(r, 1, kek, {}, {}, &o) == 0x6A80);
+    CHECK(r.approver.calls == calls);
+    // Exports always ask, even for a key that is approved for the session.
+    CHECK(compute(r, 3, once, {12, 0, 0, 0, 0, 16}, Bytes(20), &o) == 0x9000);
+    for (int i = 0; i < 2; i++) CHECK(secret(r, 0x1B, 0, cat(kek, once), &o) == 0x9000 && o == w32);
+    CHECK(r.approver.calls == calls + 3 && r.approver.last.action == R::ExportKey);
+    CHECK(r.approver.last.keyId == 4 && r.approver.last.otherKeyId == 3 && !r.approver.last.wholeSession);
+    r.approver.allow = false;
+    CHECK(secret(r, 0x1B, 0, cat(kek, once), &o) == 0x6985 && o.empty());
+    CHECK(secret(r, 0x1C, 0, cat(cat(kek, attributes(1, 32, 0, "copy")), w32)) == 0x6985);
+    r.approver.allow = true;
+
+    CHECK(secret(r, 0x1C, 0, cat(cat(kek, attributes(1, 32, 0, "copy")), w32), &copy) == 0x9000);
+    CHECK(r.approver.last.action == R::UnwrapKey && r.approver.last.keyId == 3);
+    const hsm::SecretKey &made = r.store.secrets.keys[5];
+    CHECK(!memcmp(made.value, d32.data(), 32) && made.flags == hsm::SecretKey::Imported);
+    Bytes bad = w32;
+    bad[39] ^= 1;
+    CHECK(secret(r, 0x1C, 0, cat(cat(kek, attributes(1, 32, 0, "bad")), bad)) == 0x6300);
+    CHECK(secret(r, 0x1C, 0, cat(cat(kek, attributes(1, 24, 0, "bad")), w32)) == 0x6A80);
+    CHECK(secret(r, 0x1C, 0, cat(cat(plain, attributes(1, 32, 0, "bad")), w32)) == 0x6A80);
+    CHECK(secret(r, 0x11, 6, {}) == 0x6A88);
+    // The largest key
+    CHECK(secret(r, 0x12, 0, attributes(2, 64, 4, "big"), &big) == 0x9000);
+    CHECK(secret(r, 0x1B, 0, cat(kek, big), &o) == 0x9000 && o.size() == 72);
+    CHECK(secret(r, 0x1C, 0, cat(cat(kek, attributes(2, 64, 4, "12345678901234567890123456789012")), o)) == 0x9000);
+    CHECK(!memcmp(r.store.secrets.keys[6].value, r.store.secrets.keys[7].value, 64));
+}
+
 static void testPins() {
     Rig r;
     r.start();
@@ -545,7 +648,8 @@ static void testMalformed() {
     const Bytes newKey = attributes(1, 16, 1, "fuzz");
     const Bytes seeds[] = {cat({0x80, 0x12, 0, 0, (uint8_t)newKey.size()}, newKey),
                            {0x80, 0x15, 0, 0}, {0x80, 0x16, 0, 0, 4, 1, 2, 3, 4}, {0x80, 0x11, 0, 0, 0},
-                           {0x80, 0x17, 3, 0, 10, 0, 0, 0, 1, 12, 0, 0, 0, 0, 16}, {0x80, 0x18, 0, 0, 0},
+                           {0x80, 0x17, 3, 0, 10, 0, 0, 0, 1, 12, 0, 0, 0, 0, 16}, {0x80, 0x18, 0, 0, 0}, {0x80, 0x1B, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0, 2},
+                           cat({0x80, 0x1C, 0, 0, 35, 0, 0, 0, 1, 1, 16, 0, 1, 1, 1, 1}, Bytes(24, 7)),
                            cat({0x80, 0x20, 0, 0x80, 8}, pin("123456")), rsaPart, rsaEnd, signCmd(0x82, Bytes(48, 1)), signCmd(0x9A, Bytes(32, 1)), signCmd(0x9D, Bytes(32, 1)), verify("123456"),
                            {0, 0xCB, 0x3F, 0xFF, 5, 0x5C, 3, 0x5F, 0xC1, 5, 0}, {0, 0xC0, 0, 0, 0}};
     for (int i = 0; i < 100000; i++) {
@@ -569,6 +673,7 @@ int main() {
     testApproval();
     testExtraKeys();
     testSecretKeys();
+    testMacsAndWrapping();
     testPins();
     testMalformed();
     printf("%d checks, %d failures\n", checks, failures);

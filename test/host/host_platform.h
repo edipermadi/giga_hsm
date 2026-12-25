@@ -84,9 +84,25 @@ public:
         return ok;
     }
 
-    bool hmacSha256(const uint8_t *key, size_t keyLen, const uint8_t *in, size_t len,
-                    uint8_t out[32]) override {
-        return HMAC(EVP_sha256(), key, (int)keyLen, in, len, out, nullptr) != nullptr;
+    bool hmac(Hash hash, const uint8_t *key, size_t keyLen, const uint8_t *in, size_t len,
+              uint8_t *out) override {
+        const EVP_MD *md = hash == Hash::Sha256 ? EVP_sha256() : hash == Hash::Sha384 ? EVP_sha384() : EVP_sha512();
+        return HMAC(md, key, (int)keyLen, in, len, out, nullptr) != nullptr;
+    }
+    bool cmac(const uint8_t *key, size_t keyLen, const uint8_t *in, size_t len, uint8_t out[16]) override {
+        const char *cipher = keyLen == 16 ? "AES-128-CBC" : keyLen == 24 ? "AES-192-CBC" : "AES-256-CBC";
+        size_t n = 0;
+        return EVP_Q_mac(nullptr, "CMAC", nullptr, cipher, nullptr, key, keyLen, in, len, out, 16, &n) && n == 16;
+    }
+    bool aesBlock(bool encrypt, const uint8_t *key, size_t keyLen, const uint8_t in[16],
+                  uint8_t out[16]) override {
+        const EVP_CIPHER *type = keyLen == 16 ? EVP_aes_128_ecb() : keyLen == 24 ? EVP_aes_192_ecb() : EVP_aes_256_ecb();
+        EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new();
+        int n = 0;
+        const bool ok = EVP_CipherInit_ex(c, type, nullptr, key, nullptr, encrypt) == 1 &&
+                        EVP_CIPHER_CTX_set_padding(c, 0) == 1 && EVP_CipherUpdate(c, out, &n, in, 16) == 1 && n == 16;
+        EVP_CIPHER_CTX_free(c);
+        return ok;
     }
     bool gcmEncrypt(const uint8_t *key, size_t keyLen, const uint8_t *iv, size_t ivLen,
                     const uint8_t *aad, size_t aadLen, uint8_t *text, size_t len, uint8_t *tag,

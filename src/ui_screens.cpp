@@ -116,12 +116,15 @@ void showPrompt(const hsm::ApprovalRequest &r, uint32_t timeoutMs) {
         case R::Mac: title = "Use key for a MAC?"; break;
         case R::Encrypt: title = "Encrypt with key?"; break;
         case R::Decrypt: title = "Decrypt with key?"; break;
+        case R::UnwrapKey: title = "Import using key?"; break;
         case R::DeleteKey: title = "Delete key?"; break;
+        case R::ExportKey: title = "Export key?"; break;
     }
     lv_label_set_text(promptTitle, title);
     lv_label_set_text_fmt(promptKey, "%s %02u: %s", r.secretKey ? "Secret key" : "Key",
                           (unsigned)r.keyId, r.keyName);
     lv_label_set_text(promptNote, r.action == R::DeleteKey ? "This cannot be undone."
+                                  : r.action == R::ExportKey ? "Whoever has that key can read this one."
                                   : r.wholeSession ? "Approving allows every use of this key\nuntil the PC logs out."
                                                    : "");
 
@@ -134,6 +137,9 @@ void showPrompt(const hsm::ApprovalRequest &r, uint32_t timeoutMs) {
     }
     if (r.dataLen) {
         lv_label_set_text_fmt(promptData, "%s starts with\n%s", data, hex);
+    } else if (r.action == R::ExportKey) {
+        lv_label_set_text_fmt(promptData, "Encrypted with\nSecret key %02u: %s", (unsigned)r.otherKeyId,
+                              r.otherKeyName);
     } else {
         lv_label_set_text(promptData, "");
     }

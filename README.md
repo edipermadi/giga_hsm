@@ -112,10 +112,32 @@ modules can be used at the same time, with the same PIN, but each has its own lo
     p11 --decrypt -m AES-GCM --iv <the same> --tag-bits-len 128 --id 01 -i sealed -o plain
     p11 --delete-object --type secrkey --id 02
 
-Supported are HMAC-SHA256 (16 to 64 byte keys) and AES-GCM (16, 24 or 32 byte keys), with up to
-32 KB of input for each operation. **Never use an IV twice with the same AES key**; the board
+| Key | Mechanisms | Key size in bytes |
+|---|---|---|
+| `GENERIC` | HMAC with SHA-256, SHA-384 or SHA-512 | 16 to 64 |
+| `AES` | AES-GCM | 16, 24 or 32 |
+| `AES` with `--usage-sign` | AES-CMAC | 16, 24 or 32 |
+| `AES` with `--usage-wrap` | AES key wrap (RFC 3394) | 16, 24 or 32 |
+
+An AES key does only the job it was created for. Each operation takes up to 32 KB of input. **Never use an IV twice with the same AES key**; the board
 does not check this. Keys cannot be read back, so keep a copy of one you import if you need it.
 `pkcs11-tool` prints a warning about `VALUE` when it lists them, which is expected.
+
+### Backing up keys and moving them to another board
+
+A key can leave the board only if it was created with `--extractable`, and then only encrypted
+with a wrapping key. Its length must be a multiple of 8 bytes. Every export asks for a tap and
+shows both keys. The second board needs the same wrapping key, so import that from a file:
+
+    p11 --write-object wrap.bin --type secrkey --key-type AES:32 --usage-wrap --label backup --id 10
+    p11 --keygen --key-type GENERIC:32 --extractable --label api2 --id 11
+    p11 --wrap -m AES-KEY-WRAP --id 10 --application-id 11 -o api2.wrapped
+    p11 --unwrap -m AES-KEY-WRAP --id 10 -i api2.wrapped --key-type GENERIC: \
+        --application-id 12 --application-label api2-copy
+
+**Anyone with `wrap.bin` and the wrapped file has the key**, so keep that file offline or delete
+it. Anyone who has your PIN can also import a wrapping key of their own; the tap is what stops
+them from using it to export yours.
 
 ### Touch approval for each key
 
@@ -129,7 +151,7 @@ What a key asks for is chosen when it is created and cannot be changed later:
 
 For the second kind, set `GIGA_HSM_TOUCH=once` when creating the key, or the attribute
 `CKA_GIGA_HSM_TOUCH_ONCE_PER_LOGIN` from `host/pkcs11/giga_hsm_pkcs11.h` in your own code.
-Deleting a key always asks. Creating one needs only the PIN.
+Deleting and exporting a key always ask. Creating one needs only the PIN.
 
 The prompt shows the start of the SHA-256 of the data, which you can compare with `sha256sum`.
 A refused request returns `CKR_FUNCTION_REJECTED`.
@@ -139,6 +161,6 @@ A refused request returns `CKR_FUNCTION_REJECTED`.
     test/run_host_tests.sh          # no board needed
     PIN=123456 test/pkcs11_check.sh # against the connected board
 
-    # AES and HMAC keys on the board (11 taps)
+    # AES and HMAC keys on the board (24 taps)
     g++ -std=c++17 test/module_check.cpp -lcrypto -ldl -o build/module_check
     build/module_check build/giga-hsm-pkcs11.so 123456

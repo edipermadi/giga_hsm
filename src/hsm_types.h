@@ -68,8 +68,9 @@ constexpr size_t kMaxIdLen = 16;
 constexpr size_t kMaxLabelLen = 32;
 
 struct SecretKey {
-    enum Type : uint8_t { Aes = 1, Hmac = 2 };
-    enum Flags : uint8_t { TouchOncePerSession = 1, Imported = 2 };
+    // An AES key does one job only, because mixing them can expose wrapped keys.
+    enum Type : uint8_t { AesGcm = 1, Hmac = 2, AesCmac = 3, AesWrap = 4 };
+    enum Flags : uint8_t { TouchOncePerSession = 1, Imported = 2, Exportable = 4 };
     uint32_t serial; // never reused; 0 for an empty slot
     uint8_t type;
     uint8_t valueLen;
@@ -113,8 +114,15 @@ public:
     virtual bool rsaPrivate(const uint8_t primes[kRsaLen], const uint8_t modulus[kRsaLen],
                             const uint8_t in[kRsaLen], uint8_t out[kRsaLen]) = 0;
 
-    virtual bool hmacSha256(const uint8_t *key, size_t keyLen, const uint8_t *in, size_t len,
-                            uint8_t out[32]) = 0;
+    enum class Hash : uint8_t { Sha256 = 0, Sha384 = 1, Sha512 = 2 };
+    static size_t hashLen(Hash h) { return h == Hash::Sha256 ? 32 : h == Hash::Sha384 ? 48 : 64; }
+    virtual bool hmac(Hash hash, const uint8_t *key, size_t keyLen, const uint8_t *in, size_t len,
+                      uint8_t *out) = 0;
+    virtual bool cmac(const uint8_t *key, size_t keyLen, const uint8_t *in, size_t len,
+                      uint8_t out[16]) = 0;
+    // One block, without a mode. `in` and `out` may be the same.
+    virtual bool aesBlock(bool encrypt, const uint8_t *key, size_t keyLen, const uint8_t in[16],
+                          uint8_t out[16]) = 0;
     // AES-GCM, in place.
     virtual bool gcmEncrypt(const uint8_t *key, size_t keyLen, const uint8_t *iv, size_t ivLen,
                             const uint8_t *aad, size_t aadLen, uint8_t *text, size_t len,
@@ -131,8 +139,9 @@ struct ApprovalRequest {
         Sign,         // data: the digest
         KeyAgreement, // data: the peer's public key
         RsaRaw,       // decryption or an RSA-PSS signature, which look the same; data: the input
-        Mac, Encrypt, Decrypt, // data: SHA-256 of the input
-        DeleteKey,             // no data
+        Mac, Encrypt, Decrypt, UnwrapKey, // data: SHA-256 of the input
+        DeleteKey,                        // no data
+        ExportKey,                        // no data; otherKey is the wrapping key
     };
     uint8_t keyId; // PKCS#11 ID, or the slot number of a secret key
     const char *keyName;
@@ -141,6 +150,8 @@ struct ApprovalRequest {
     size_t dataLen;
     bool secretKey;    // AES or HMAC
     bool wholeSession; // a yes also covers later uses, until the PIN session ends
+    uint8_t otherKeyId;
+    const char *otherKeyName;
 };
 
 class Approver {

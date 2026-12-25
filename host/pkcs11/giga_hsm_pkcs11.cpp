@@ -18,9 +18,11 @@ namespace {
 using Bytes = std::vector<uint8_t>;
 
 const uint8_t kAtr[] = {0x3B, 0x89, 0x01, 0x80, 0x57, 'G', 'i', 'g', 'a', 'H', 'S', 'M'}; // then a checksum
-enum : uint8_t { TYPE_AES = 1, TYPE_HMAC = 2, FLAG_ONCE = 1, FLAG_IMPORTED = 2 };
+enum : uint8_t { TYPE_GCM = 1, TYPE_HMAC = 2, TYPE_CMAC = 3, TYPE_WRAP = 4 };
+enum : uint8_t { FLAG_ONCE = 1, FLAG_IMPORTED = 2, FLAG_EXPORTABLE = 4 };
 enum : uint8_t { OP_MAC = 1, OP_CHECK = 2, OP_ENCRYPT = 3, OP_DECRYPT = 4 };
-constexpr size_t kMacLen = 32, kMaxId = 16, kMaxLabel = 32;
+constexpr uint8_t kProtocol = 2; // of the board's commands
+constexpr size_t kWrapOverhead = 8, kMaxId = 16, kMaxLabel = 32;
 
 struct Key {
     uint32_t serial;
@@ -155,7 +157,7 @@ CK_RV listKeys(Card &card, std::vector<Key> &keys) {
     Bytes r;
     CK_RV rv = card.command(0x10, 0, 0, {}, &r);
     if (rv != CKR_OK) return rv;
-    if (r.size() < 6 || r[0] != 1) return CKR_DEVICE_ERROR;
+    if (r.size() < 6 || r[0] != kProtocol) return CKR_DEVICE_ERROR;
     for (uint8_t slot = 0, n = r[1]; slot < n; slot++) {
         const unsigned sw = card.send(0x11, slot, 0, nullptr, 0, &r);
         if (sw == 0x6A88) continue;
@@ -179,6 +181,8 @@ struct Session {
     uint32_t key = 0;
     Bytes iv, aad, data;
     size_t tagLen = 0;
+    size_t macLen = 0;
+    uint8_t algorithm = 0; // of the MAC
     bool finding = false;
     std::vector<CK_OBJECT_HANDLE> found;
 
@@ -365,7 +369,11 @@ const struct {
     CK_MECHANISM_INFO info; // key sizes in bytes
 } kMechanisms[] = {
     {CKM_SHA256_HMAC, {16, 64, CKF_HW | CKF_SIGN | CKF_VERIFY}},
+    {CKM_SHA384_HMAC, {16, 64, CKF_HW | CKF_SIGN | CKF_VERIFY}},
+    {CKM_SHA512_HMAC, {16, 64, CKF_HW | CKF_SIGN | CKF_VERIFY}},
+    {CKM_AES_CMAC, {16, 32, CKF_HW | CKF_SIGN | CKF_VERIFY}},
     {CKM_AES_GCM, {16, 32, CKF_HW | CKF_ENCRYPT | CKF_DECRYPT}},
+    {CKM_AES_KEY_WRAP, {16, 32, CKF_HW | CKF_WRAP | CKF_UNWRAP}},
     {CKM_GENERIC_SECRET_KEY_GEN, {16, 64, CKF_HW | CKF_GENERATE}},
     {CKM_AES_KEY_GEN, {16, 32, CKF_HW | CKF_GENERATE}},
 };
@@ -406,7 +414,7 @@ CK_RV openSession(CK_SLOT_ID id, CK_FLAGS flags, void *, CK_NOTIFY, CK_SESSION_H
     Bytes r;
     const CK_RV rv = card.command(0x10, 0, 0, {}, &r);
     if (rv != CKR_OK) return rv;
-    if (r.size() < 6 || r[0] != 1) return CKR_TOKEN_NOT_RECOGNIZED;
+    if (r.size() < 6 || r[0] != kProtocol) return CKR_TOKEN_NOT_RECOGNIZED;
     d.maxData = get32(r.data() + 2);
     std::unique_ptr<Session> s(new Session);
     s->slot = id;
@@ -506,7 +514,8 @@ template <class T> Bytes raw(T v) {
 Bytes flag(bool v) { return {(uint8_t)(v ? CK_TRUE : CK_FALSE)}; }
 
 CK_RV attribute(const Key &k, CK_ATTRIBUTE_TYPE type, Bytes &out) {
-    const bool aes = k.type == TYPE_AES, imported = k.flags & FLAG_IMPORTED;
+    const bool aes = k.type != TYPE_HMAC, imported = k.flags & FLAG_IMPORTED;
+    const bool exportable = k.flags & FLAG_EXPORTABLE;
     switch (type) {
         case CKA_CLASS: out = raw<CK_ULONG>(CKO_SECRET_KEY); break;
         case CKA_KEY_TYPE: out = raw<CK_ULONG>(aes ? CKK_AES : CKK_GENERIC_SECRET); break;
@@ -517,7 +526,14 @@ CK_RV attribute(const Key &k, CK_ATTRIBUTE_TYPE type, Bytes &out) {
             out = raw<CK_ULONG>(imported ? CK_UNAVAILABLE_INFORMATION
                                          : (CK_ULONG)(aes ? CKM_AES_KEY_GEN : CKM_GENERIC_SECRET_KEY_GEN));
             break;
-        case CKA_ALLOWED_MECHANISMS: out = raw<CK_ULONG>(aes ? CKM_AES_GCM : CKM_SHA256_HMAC); break;
+        case CKA_ALLOWED_MECHANISMS:
+            if (k.type == TYPE_HMAC) {
+                out = raw<CK_ULONG>(CKM_SHA256_HMAC);
+                for (CK_ULONG m : {CKM_SHA384_HMAC, CKM_SHA512_HMAC}) append(out, &m, sizeof(m));
+            } else {
+                out = raw<CK_ULONG>(k.type == TYPE_GCM ? CKM_AES_GCM : k.type == TYPE_CMAC ? CKM_AES_CMAC : CKM_AES_KEY_WRAP);
+            }
+            break;
         case CKA_START_DATE:
         case CKA_END_DATE: out.clear(); break;
         case CKA_TOKEN:
@@ -525,17 +541,17 @@ CK_RV attribute(const Key &k, CK_ATTRIBUTE_TYPE type, Bytes &out) {
         case CKA_SENSITIVE:
         case CKA_DESTROYABLE: out = flag(true); break;
         case CKA_ALWAYS_SENSITIVE:
-        case CKA_NEVER_EXTRACTABLE:
         case CKA_LOCAL: out = flag(!imported); break;
+        case CKA_NEVER_EXTRACTABLE: out = flag(!imported && !exportable); break;
+        case CKA_EXTRACTABLE: out = flag(exportable); break;
         case CKA_ENCRYPT:
-        case CKA_DECRYPT: out = flag(aes); break;
+        case CKA_DECRYPT: out = flag(k.type == TYPE_GCM); break;
         case CKA_SIGN:
-        case CKA_VERIFY: out = flag(!aes); break;
-        case CKA_EXTRACTABLE:
+        case CKA_VERIFY: out = flag(k.type == TYPE_HMAC || k.type == TYPE_CMAC); break;
+        case CKA_WRAP:
+        case CKA_UNWRAP: out = flag(k.type == TYPE_WRAP); break;
         case CKA_MODIFIABLE:
         case CKA_COPYABLE:
-        case CKA_WRAP:
-        case CKA_UNWRAP:
         case CKA_DERIVE:
         case CKA_SIGN_RECOVER:
         case CKA_VERIFY_RECOVER:
@@ -625,12 +641,20 @@ CK_RV getAttributeValue(CK_SESSION_HANDLE h, CK_OBJECT_HANDLE object, CK_ATTRIBU
 }
 
 // Creates a key on the board. Requests this token cannot honour are refused,
-// except that keys are always private and sensitive, even if asked not to be,
-// and that their use follows from their type.
-CK_RV createKey(Device &d, const CK_ATTRIBUTE *tmpl, CK_ULONG count, const CK_KEY_TYPE *generate, CK_OBJECT_HANDLE *out) {
+// except that keys are always private and sensitive, even if asked not to be.
+// `generate` gives the type of a new key, `wrapped` the value of one to unwrap;
+// without either, the template has the value.
+struct Wrapped {
+    uint32_t key;
+    const unsigned char *data;
+    CK_ULONG len;
+};
+CK_RV createKey(Device &d, const CK_ATTRIBUTE *tmpl, CK_ULONG count, const CK_KEY_TYPE *generate,
+                const Wrapped *wrapped, CK_OBJECT_HANDLE *out) {
     const char *env = secure_getenv("GIGA_HSM_TOUCH");
     if (env && strcmp(env, "once") != 0 && strcmp(env, "always") != 0) return CKR_ARGUMENTS_BAD;
     bool once = env && strcmp(env, "once") == 0;
+    bool gcm = false, mac = false, wrap = false, exportable = false;
     bool token = false, haveType = generate != nullptr;
     CK_KEY_TYPE type = generate ? *generate : 0;
     CK_ULONG len = generate && *generate == CKK_GENERIC_SECRET ? 32 : 0;
@@ -648,7 +672,7 @@ CK_RV createKey(Device &d, const CK_ATTRIBUTE *tmpl, CK_ULONG count, const CK_KE
                 memcpy(&number, p, sizeof(number));
                 if (a.type == CKA_CLASS && number != CKO_SECRET_KEY) return CKR_ATTRIBUTE_VALUE_INVALID;
                 if (a.type == CKA_VALUE_LEN) {
-                    if (!generate) return CKR_TEMPLATE_INCONSISTENT;
+                    if (!generate && !wrapped) return CKR_TEMPLATE_INCONSISTENT;
                     len = number;
                 }
                 if (a.type == CKA_KEY_TYPE) {
@@ -660,26 +684,29 @@ CK_RV createKey(Device &d, const CK_ATTRIBUTE *tmpl, CK_ULONG count, const CK_KE
             case CKA_ID: id.assign(p, p + a.ulValueLen); break;
             case CKA_LABEL: label.assign(p, p + a.ulValueLen); break;
             case CKA_VALUE:
-                if (generate) return CKR_TEMPLATE_INCONSISTENT;
+                if (generate || wrapped) return CKR_TEMPLATE_INCONSISTENT;
                 if (a.ulValueLen > 64) return CKR_ATTRIBUTE_VALUE_INVALID;
                 value.assign(p, p + a.ulValueLen);
                 break;
             case CKA_TOKEN:
             case CKA_EXTRACTABLE:
-            case CKA_GIGA_HSM_TOUCH_ONCE_PER_LOGIN:
-                if (a.ulValueLen != 1) return CKR_ATTRIBUTE_VALUE_INVALID;
-                if (a.type == CKA_TOKEN) token = *p;
-                if (a.type == CKA_EXTRACTABLE && *p) return CKR_TEMPLATE_INCONSISTENT;
-                if (a.type == CKA_GIGA_HSM_TOUCH_ONCE_PER_LOGIN) once = *p;
-                break;
-            case CKA_PRIVATE:
-            case CKA_SENSITIVE:
             case CKA_ENCRYPT:
             case CKA_DECRYPT:
             case CKA_SIGN:
             case CKA_VERIFY:
             case CKA_WRAP:
             case CKA_UNWRAP:
+            case CKA_GIGA_HSM_TOUCH_ONCE_PER_LOGIN:
+                if (a.ulValueLen != 1) return CKR_ATTRIBUTE_VALUE_INVALID;
+                if (a.type == CKA_TOKEN) token = *p;
+                if (a.type == CKA_EXTRACTABLE) exportable = *p;
+                if (a.type == CKA_ENCRYPT || a.type == CKA_DECRYPT) gcm |= *p != 0;
+                if (a.type == CKA_SIGN || a.type == CKA_VERIFY) mac |= *p != 0;
+                if (a.type == CKA_WRAP || a.type == CKA_UNWRAP) wrap |= *p != 0;
+                if (a.type == CKA_GIGA_HSM_TOUCH_ONCE_PER_LOGIN) once = *p;
+                break;
+            case CKA_PRIVATE:
+            case CKA_SENSITIVE:
             case CKA_DERIVE:
             case CKA_MODIFIABLE:
             case CKA_COPYABLE:
@@ -692,7 +719,12 @@ CK_RV createKey(Device &d, const CK_ATTRIBUTE *tmpl, CK_ULONG count, const CK_KE
     }
     if (!token) return CKR_TEMPLATE_INCONSISTENT; // there are no session objects
     if (!haveType) return CKR_TEMPLATE_INCOMPLETE;
-    if (!generate) {
+    if (wrapped) {
+        if (wrapped->len < 16 + kWrapOverhead || wrapped->len > 64 + kWrapOverhead || wrapped->len % 8) return CKR_WRAPPED_KEY_LEN_RANGE;
+        if (len != 0 && len != wrapped->len - kWrapOverhead) return CKR_TEMPLATE_INCONSISTENT;
+        len = wrapped->len - kWrapOverhead;
+        value.assign(wrapped->data, wrapped->data + wrapped->len);
+    } else if (!generate) {
         if (value.empty()) return CKR_TEMPLATE_INCOMPLETE;
         len = value.size();
     } else if (len == 0) {
@@ -703,16 +735,25 @@ CK_RV createKey(Device &d, const CK_ATTRIBUTE *tmpl, CK_ULONG count, const CK_KE
     if (aes ? (len != 16 && len != 24 && len != 32) : (len < 16 || len > 64)) {
         return generate ? CKR_KEY_SIZE_RANGE : CKR_ATTRIBUTE_VALUE_INVALID;
     }
+    if (exportable && len % 8) return CKR_TEMPLATE_INCONSISTENT; // AES key wrap needs multiples of 8
+    // An AES key does one job; pkcs11-tool asks for encryption unless told otherwise.
+    // For HMAC keys there is no choice, so the usage flags are ignored.
+    if (aes && gcm + mac + wrap > 1) return CKR_TEMPLATE_INCONSISTENT;
+    const uint8_t keyType = !aes ? TYPE_HMAC : mac ? TYPE_CMAC : wrap ? TYPE_WRAP : TYPE_GCM;
     if (id.size() > kMaxId || label.size() > kMaxLabel) return CKR_ATTRIBUTE_VALUE_INVALID;
 
-    Bytes cmd = {(uint8_t)(aes ? TYPE_AES : TYPE_HMAC), (uint8_t)len, (uint8_t)(once ? FLAG_ONCE : 0), (uint8_t)id.size()};
+    Bytes cmd;
+    if (wrapped) cmd = be32(wrapped->key);
+    const uint8_t head[] = {keyType, (uint8_t)len, (uint8_t)((once ? FLAG_ONCE : 0) | (exportable ? FLAG_EXPORTABLE : 0)), (uint8_t)id.size()};
+    append(cmd, head, sizeof(head));
     append(cmd, id.data(), id.size());
     cmd.push_back((uint8_t)label.size());
     append(cmd, label.data(), label.size());
     append(cmd, value.data(), value.size());
     Bytes r;
     Card card(d);
-    const CK_RV rv = card.command(generate ? 0x12 : 0x13, 0, 0, cmd, &r);
+    const unsigned sw = card.send(generate ? 0x12 : wrapped ? 0x1C : 0x13, 0, 0, cmd.data(), cmd.size(), &r);
+    const CK_RV rv = sw == 0x6300 ? CKR_WRAPPED_KEY_INVALID : card.result(sw);
     explicit_bzero(cmd.data(), cmd.size());
     if (!value.empty()) explicit_bzero(value.data(), value.size());
     if (rv != CKR_OK) return rv;
@@ -726,7 +767,7 @@ CK_RV createObject(CK_SESSION_HANDLE h, CK_ATTRIBUTE *tmpl, CK_ULONG count, CK_O
     SESSION(h);
     if (!d.loggedIn) return CKR_USER_NOT_LOGGED_IN;
     if (!(s.flags & CKF_RW_SESSION)) return CKR_SESSION_READ_ONLY;
-    return createKey(d, tmpl, count, nullptr, object);
+    return createKey(d, tmpl, count, nullptr, nullptr, object);
 }
 
 CK_RV generateKey(CK_SESSION_HANDLE h, CK_MECHANISM *mechanism, CK_ATTRIBUTE *tmpl, CK_ULONG count, CK_OBJECT_HANDLE *key) {
@@ -738,7 +779,7 @@ CK_RV generateKey(CK_SESSION_HANDLE h, CK_MECHANISM *mechanism, CK_ATTRIBUTE *tm
     else return CKR_MECHANISM_INVALID;
     if (!d.loggedIn) return CKR_USER_NOT_LOGGED_IN;
     if (!(s.flags & CKF_RW_SESSION)) return CKR_SESSION_READ_ONLY;
-    return createKey(d, tmpl, count, &type, key);
+    return createKey(d, tmpl, count, &type, nullptr, key);
 }
 
 CK_RV destroyObject(CK_SESSION_HANDLE h, CK_OBJECT_HANDLE object) {
@@ -752,6 +793,53 @@ CK_RV destroyObject(CK_SESSION_HANDLE h, CK_OBJECT_HANDLE object) {
     return rv == CKR_KEY_HANDLE_INVALID ? CKR_OBJECT_HANDLE_INVALID : rv;
 }
 
+CK_RV wrappingKey(Device &d, const CK_MECHANISM *mechanism, CK_OBJECT_HANDLE h, Key &key) {
+    if (mechanism->mechanism != CKM_AES_KEY_WRAP) return CKR_MECHANISM_INVALID;
+    if (mechanism->ulParameterLen) return CKR_MECHANISM_PARAM_INVALID; // only the standard IV
+    if (!d.loggedIn) return CKR_USER_NOT_LOGGED_IN;
+    const CK_RV rv = findKey(d, h, key);
+    if (rv == CKR_OBJECT_HANDLE_INVALID) return CKR_WRAPPING_KEY_HANDLE_INVALID;
+    if (rv == CKR_OK && key.type != TYPE_WRAP) return CKR_WRAPPING_KEY_TYPE_INCONSISTENT;
+    return rv;
+}
+
+CK_RV wrapKey(CK_SESSION_HANDLE h, CK_MECHANISM *mechanism, CK_OBJECT_HANDLE wrapping, CK_OBJECT_HANDLE object,
+              unsigned char *out, CK_ULONG *outLen) {
+    if (!mechanism || !outLen) return CKR_ARGUMENTS_BAD;
+    SESSION(h);
+    Key w, k;
+    CK_RV rv = wrappingKey(d, mechanism, wrapping, w);
+    if (rv != CKR_OK) return rv;
+    rv = findKey(d, object, k);
+    if (rv != CKR_OK) return rv == CKR_OBJECT_HANDLE_INVALID ? CKR_KEY_HANDLE_INVALID : rv;
+    if (!(k.flags & FLAG_EXPORTABLE)) return CKR_KEY_UNEXTRACTABLE;
+    const CK_ULONG need = k.len + kWrapOverhead, room = *outLen;
+    *outLen = need;
+    if (!out) return CKR_OK;
+    if (room < need) return CKR_BUFFER_TOO_SMALL;
+    Bytes cmd = be32(w.serial), r;
+    append(cmd, be32(k.serial).data(), 4);
+    Card card(d);
+    rv = card.command(0x1B, 0, 0, cmd, &r);
+    if (rv == CKR_OK && r.size() != need) rv = CKR_DEVICE_ERROR;
+    if (rv == CKR_OK) memcpy(out, r.data(), need);
+    return rv;
+}
+
+CK_RV unwrapKey(CK_SESSION_HANDLE h, CK_MECHANISM *mechanism, CK_OBJECT_HANDLE unwrapping, unsigned char *data,
+                CK_ULONG len, CK_ATTRIBUTE *tmpl, CK_ULONG count, CK_OBJECT_HANDLE *key) {
+    if (!mechanism || !data || (!tmpl && count) || !key) return CKR_ARGUMENTS_BAD;
+    SESSION(h);
+    Key w;
+    const CK_RV rv = wrappingKey(d, mechanism, unwrapping, w);
+    if (rv == CKR_WRAPPING_KEY_HANDLE_INVALID) return CKR_UNWRAPPING_KEY_HANDLE_INVALID;
+    if (rv == CKR_WRAPPING_KEY_TYPE_INCONSISTENT) return CKR_UNWRAPPING_KEY_TYPE_INCONSISTENT;
+    if (rv != CKR_OK) return rv;
+    if (!(s.flags & CKF_RW_SESSION)) return CKR_SESSION_READ_ONLY;
+    const Wrapped wrapped = {w.serial, data, len};
+    return createKey(d, tmpl, count, nullptr, &wrapped, key);
+}
+
 // ---- Using keys ------------------------------------------------------------
 // Data is collected here and sent in one go, so the board is not blocked for
 // other programs between calls, and there is one tap for each operation.
@@ -762,11 +850,22 @@ CK_RV begin(CK_SESSION_HANDLE h, Op op, CK_MECHANISM *mechanism, CK_OBJECT_HANDL
     if (s.op != Op::None) return CKR_OPERATION_ACTIVE;
     if (!d.loggedIn) return CKR_USER_NOT_LOGGED_IN;
     const bool mac = op == Op::Sign || op == Op::Verify;
-    if (mechanism->mechanism != (mac ? CKM_SHA256_HMAC : CKM_AES_GCM)) return CKR_MECHANISM_INVALID;
+    uint8_t type = TYPE_HMAC, algorithm = 0;
+    size_t macLen = 0;
+    switch (mechanism->mechanism) {
+        case CKM_SHA256_HMAC: macLen = 32; break;
+        case CKM_SHA384_HMAC: macLen = 48, algorithm = 1; break;
+        case CKM_SHA512_HMAC: macLen = 64, algorithm = 2; break;
+        case CKM_AES_CMAC: macLen = 16, type = TYPE_CMAC; break;
+        case CKM_AES_GCM: type = TYPE_GCM; break;
+        default: return CKR_MECHANISM_INVALID;
+    }
+    if (mac != (macLen != 0)) return CKR_MECHANISM_INVALID;
     Key k;
     const CK_RV rv = findKey(d, key, k);
     if (rv != CKR_OK) return rv == CKR_OBJECT_HANDLE_INVALID ? CKR_KEY_HANDLE_INVALID : rv;
-    if (k.type != (mac ? TYPE_HMAC : TYPE_AES)) return CKR_KEY_TYPE_INCONSISTENT;
+    if ((k.type == TYPE_HMAC) != (type == TYPE_HMAC)) return CKR_KEY_TYPE_INCONSISTENT;
+    if (k.type != type) return CKR_KEY_FUNCTION_NOT_PERMITTED; // an AES key for another job
     if (mac) {
         if (mechanism->ulParameterLen) return CKR_MECHANISM_PARAM_INVALID;
     } else {
@@ -781,6 +880,8 @@ CK_RV begin(CK_SESSION_HANDLE h, Op op, CK_MECHANISM *mechanism, CK_OBJECT_HANDL
         s.tagLen = p.ulTagBits / 8;
     }
     s.key = k.serial;
+    s.macLen = macLen;
+    s.algorithm = algorithm;
     s.op = op;
     return CKR_OK;
 }
@@ -805,7 +906,7 @@ CK_RV compute(const Session &s, Device &d, uint8_t op, const Bytes &param, Bytes
     if (rv != CKR_OK) return rv;
     Bytes cmd = be32(s.key);
     append(cmd, param.data(), param.size());
-    const unsigned sw = card.send(0x17, op, 0, cmd.data(), cmd.size(), &out);
+    const unsigned sw = card.send(0x17, op, s.algorithm, cmd.data(), cmd.size(), &out);
     if (sw == 0x6300) return op == OP_CHECK ? CKR_SIGNATURE_INVALID : CKR_ENCRYPTED_DATA_INVALID;
     if (sw != 0x9000 || op == OP_MAC || op == OP_CHECK) return card.result(sw);
     if (out.size() != 4) return CKR_DEVICE_ERROR;
@@ -827,7 +928,7 @@ CK_RV finish(Session &s, Device &d, const unsigned char *in, CK_ULONG inLen, uns
     if (!outLen || (!in && inLen)) return s.end(), CKR_ARGUMENTS_BAD;
     const size_t total = s.data.size() + inLen;
     if (s.op == Op::Decrypt && total < s.tagLen) return s.end(), CKR_ENCRYPTED_DATA_LEN_RANGE;
-    const size_t need = s.op == Op::Sign ? kMacLen : s.op == Op::Encrypt ? total + s.tagLen : total - s.tagLen;
+    const size_t need = s.op == Op::Sign ? s.macLen : s.op == Op::Encrypt ? total + s.tagLen : total - s.tagLen;
     if (!out || *outLen < need) {
         const bool query = !out;
         *outLen = need;
@@ -884,7 +985,7 @@ CK_RV final(CK_SESSION_HANDLE h, Op op, unsigned char *out, CK_ULONG *outLen) {
 CK_RV check(Session &s, Device &d, const unsigned char *sig, CK_ULONG len) {
     CK_RV rv = CKR_ARGUMENTS_BAD;
     Bytes none;
-    if (sig) rv = len != kMacLen ? CKR_SIGNATURE_LEN_RANGE : compute(s, d, OP_CHECK, Bytes(sig, sig + len), none);
+    if (sig) rv = len != s.macLen ? CKR_SIGNATURE_LEN_RANGE : compute(s, d, OP_CHECK, Bytes(sig, sig + len), none);
     s.end();
     return rv;
 }
@@ -997,8 +1098,8 @@ CK_FUNCTION_LIST functions() {
     f.C_DecryptVerifyUpdate = unsupported;
     f.C_GenerateKey = generateKey;
     f.C_GenerateKeyPair = unsupported;
-    f.C_WrapKey = unsupported;
-    f.C_UnwrapKey = unsupported;
+    f.C_WrapKey = wrapKey;
+    f.C_UnwrapKey = unwrapKey;
     f.C_DeriveKey = unsupported;
     f.C_SeedRandom = unsupported;
     f.C_GenerateRandom = generateRandom;
