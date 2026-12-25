@@ -122,6 +122,17 @@ bool UsbCcid::send(uint8_t *data, size_t len) {
     return true;
 }
 
+bool UsbCcid::extendTime() {
+    if (!_configured || _cardResetPending) return false;
+    memset(_extension, 0, sizeof(_extension));
+    _extension[0] = 0x80;   // RDR_to_PC_DataBlock
+    _extension[5] = _rx[5]; // slot and sequence of the pending command
+    _extension[6] = _rx[6];
+    _extension[7] = 0x80;   // time extension requested
+    _extension[8] = 1;      // by one more normal timeout
+    return send(_extension, sizeof(_extension));
+}
+
 void UsbCcid::poll() {
     if (_cardResetPending) {
         _cardResetPending = false;

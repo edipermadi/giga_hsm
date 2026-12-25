@@ -59,6 +59,18 @@ private:
     }
 };
 
+class HostApprover : public hsm::Approver {
+public:
+    bool approve(const hsm::ApprovalRequest &r) override {
+        calls++;
+        last = r;
+        return allow;
+    }
+    bool allow = true;
+    int calls = 0;
+    hsm::ApprovalRequest last = {};
+};
+
 class MemStore : public hsm::Store {
 public:
     bool load(hsm::CardState &s) override {

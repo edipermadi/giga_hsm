@@ -3,6 +3,7 @@
 # and wrong-PIN handling. The one wrong PIN is followed by a correct one, so
 # the retry counter ends up full again.
 #   PIN=123456 test/pkcs11_check.sh
+# On the board, tap Approve each time the display asks (4 times).
 # MODULE and PKCS11_TOOL override the OpenSC files used.
 set -eu
 PIN=${PIN:-123456}
@@ -10,12 +11,13 @@ TOOL=${PKCS11_TOOL:-pkcs11-tool}
 MODULE=${MODULE:-opensc-pkcs11.so}
 D=$(mktemp -d)
 trap 'rm -rf "$D"' EXIT
-p11() { timeout 30 "$TOOL" --module "$MODULE" --token-label "$LABEL" "$@"; }
+p11() { timeout 45 "$TOOL" --module "$MODULE" --token-label "$LABEL" "$@"; }
 step() { printf '%-44s' "$1"; }
 
 LABEL=$(timeout 30 "$TOOL" --module "$MODULE" -L | sed -n 's/.*token label *: *\(Giga HSM [0-9A-F]*\).*/\1/p' | head -n 1)
 [ -n "$LABEL" ] || { echo "no Giga HSM token found"; exit 1; }
 echo "token: $LABEL"
+[ -n "${OPENSC_CONF:-}" ] || echo "Tap Approve on the display when asked (4 times)."
 
 head -c 1000 /dev/urandom >"$D/msg"
 openssl dgst -sha256 -binary "$D/msg" >"$D/digest"

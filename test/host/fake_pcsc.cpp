@@ -25,11 +25,15 @@ static const char kName[] = "Giga HSM (host test) 00 00";
 struct Sim {
     HostCrypto crypto;
     FileStore store{getenv("GIGA_HSM_STATE") ? getenv("GIGA_HSM_STATE") : "giga_hsm_state.bin"};
-    hsm::PivCard card{crypto, store};
+    HostApprover approver;
+    hsm::PivCard card{crypto, store, approver};
     hsm::CcidReader reader{card};
     uint8_t reply[hsm::CcidReader::kMaxMessage];
 
-    Sim() { card.begin(); }
+    Sim() {
+        approver.allow = !getenv("GIGA_HSM_DENY");
+        card.begin();
+    }
     size_t send(uint8_t type, const uint8_t *data = nullptr, size_t len = 0) {
         uint8_t m[hsm::CcidReader::kMaxMessage] = {type, (uint8_t)len, (uint8_t)(len >> 8)};
         if (len > sizeof(m) - 10) return 0;

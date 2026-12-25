@@ -9,11 +9,16 @@ class PivCard {
 public:
     static constexpr size_t kMaxResponse = 258; // 256 data bytes + SW
 
-    PivCard(Crypto &crypto, Store &store);
+    static constexpr size_t kNameLen = 24;
+
+    PivCard(Crypto &crypto, Store &store, Approver &approver);
 
     // Loads the stored state, creating keys and certificates on first use.
     bool begin();
     bool ready() const { return _ready; }
+
+    // Token name as shown by PKCS#11, e.g. "Giga HSM 1A2B3C4D".
+    void name(char out[kNameLen]) const;
 
     // Card reset: forgets the PIN and any partly read response.
     void reset();
@@ -49,6 +54,7 @@ private:
 
     Crypto &_crypto;
     Store &_store;
+    Approver &_approver;
     CardState _state;
     bool _ready;
     bool _pinVerified;

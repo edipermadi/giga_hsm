@@ -33,15 +33,16 @@ const uint8_t kDefaultPuk[8] = {'1', '2', '3', '4', '5', '6', '7', '8'};
 
 struct SlotInfo {
     uint8_t ref;
+    const char *name;
     uint8_t certTag; // last byte of the 5FC1xx object tag
     bool canSign;
     bool pinAlways;
     KeyUsage usage;
 };
 const SlotInfo kSlots[kNumKeys] = {
-    {0x9A, 0x05, true, false, {7, 0x80}},  // authentication: digitalSignature
-    {0x9C, 0x0A, true, true, {6, 0xC0}},   // signature: + nonRepudiation
-    {0x9D, 0x0B, false, false, {3, 0x08}}, // key management: keyAgreement
+    {0x9A, "Authentication", 0x05, true, false, {7, 0x80}},  // authentication: digitalSignature
+    {0x9C, "Digital signature", 0x0A, true, true, {6, 0xC0}},   // signature: + nonRepudiation
+    {0x9D, "Key management", 0x0B, false, false, {3, 0x08}}, // key management: keyAgreement
 };
 
 void secureZero(void *p, size_t n) {
@@ -102,8 +103,8 @@ size_t putLength(uint8_t *p, size_t len) {
 
 } // namespace
 
-PivCard::PivCard(Crypto &crypto, Store &store)
-    : _crypto(crypto), _store(store), _state(), _ready(false), _pinVerified(false),
+PivCard::PivCard(Crypto &crypto, Store &store, Approver &approver)
+    : _crypto(crypto), _store(store), _approver(approver), _state(), _ready(false), _pinVerified(false),
       _pinFresh(false), _respLen(0), _respPos(0) {}
 
 bool PivCard::begin() {
@@ -129,6 +130,11 @@ size_t PivCard::atr(uint8_t *out, size_t cap) {
     return sizeof(kAtr) + 1;
 }
 
+void PivCard::name(char out[kNameLen]) const {
+    snprintf(out, kNameLen, "Giga HSM %02X%02X%02X%02X", _state.guid[0], _state.guid[1],
+             _state.guid[2], _state.guid[3]);
+}
+
 bool PivCard::provision() {
     memset(&_state, 0, sizeof(_state));
     if (!_crypto.random(_state.guid, sizeof(_state.guid)) ||
@@ -138,14 +144,13 @@ bool PivCard::provision() {
     _state.guid[6] = (_state.guid[6] & 0x0F) | 0x40; // UUID version 4
     _state.guid[8] = (_state.guid[8] & 0x3F) | 0x80;
 
-    char name[24];
-    snprintf(name, sizeof(name), "Giga HSM %02X%02X%02X%02X", _state.guid[0], _state.guid[1],
-             _state.guid[2], _state.guid[3]);
+    char tokenName[kNameLen];
+    name(tokenName);
 
     for (size_t i = 0; i < kNumKeys; i++) {
         KeySlot &k = _state.keys[i];
         if (!_crypto.generateKey(k.priv, k.pub)) return false;
-        k.certLen = (uint16_t)buildSelfSignedCert(_crypto, k.priv, k.pub, name, kSlots[i].usage,
+        k.certLen = (uint16_t)buildSelfSignedCert(_crypto, k.priv, k.pub, tokenName, kSlots[i].usage,
                                                   k.cert, sizeof(k.cert));
         if (k.certLen == 0) return false;
     }
@@ -427,11 +432,17 @@ uint16_t PivCard::generalAuthenticate(const Apdu &a, bool pinJustVerified) {
     uint8_t result[kMaxSigLen];
     size_t resultLen = 0;
     const uint8_t *priv = _state.keys[slot].priv;
-    if (kSlots[slot].canSign) {
-        if (!input || inputLen == 0 || inputLen > 32) return SW_WRONG_DATA;
+    const bool sign = kSlots[slot].canSign;
+    if (sign ? (!input || inputLen == 0 || inputLen > 32) : (!peer || peerLen != kPubLen)) {
+        return SW_WRONG_DATA;
+    }
+    const ApprovalRequest request = {(uint8_t)(slot + 1), kSlots[slot].name, !sign,
+                                     sign ? input : peer, sign ? inputLen : peerLen};
+    if (!_approver.approve(request)) return SW_CONDITIONS;
+
+    if (sign) {
         if (!_crypto.sign(priv, input, inputLen, result, &resultLen)) return SW_INTERNAL;
     } else {
-        if (!peer || peerLen != kPubLen) return SW_WRONG_DATA;
         if (!_crypto.ecdh(priv, peer, result)) return SW_WRONG_DATA;
         resultLen = 32;
     }

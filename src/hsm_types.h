@@ -46,6 +46,22 @@ public:
                       uint8_t out[32]) = 0;
 };
 
+// One private-key operation waiting for the user's consent.
+struct ApprovalRequest {
+    uint8_t keyId;        // PKCS#11 ID: 1, 2 or 3
+    const char *keyName;
+    bool isKeyAgreement;  // otherwise a signature
+    const uint8_t *data;  // digest to sign, or the peer's public key
+    size_t dataLen;
+};
+
+class Approver {
+public:
+    virtual ~Approver() {}
+    // Blocks until the user decides. Anything but a clear yes must return false.
+    virtual bool approve(const ApprovalRequest &request) = 0;
+};
+
 class Store {
 public:
     virtual ~Store() {}

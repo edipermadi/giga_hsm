@@ -16,6 +16,10 @@ public:
     // Processes a waiting request, if any. Call from loop().
     void poll();
 
+    // Asks the host to keep waiting. Call at least once a second while a card
+    // command is being processed. Returns false once the host has gone away.
+    bool extendTime();
+
 protected:
     void init(EndpointResolver &resolver) override;
     const uint8_t *configuration_desc(uint8_t index) override;
@@ -47,6 +51,7 @@ private:
     uint8_t _packet[kPacket] __attribute__((aligned(4)));
     uint8_t _rx[hsm::CcidReader::kMaxMessage];
     uint8_t _tx[hsm::CcidReader::kMaxMessage] __attribute__((aligned(4)));
+    uint8_t _extension[hsm::CcidReader::kHeaderLen] __attribute__((aligned(4)));
     uint8_t _descriptor[9 + 9 + 54 + 7 + 7];
 };
 #endif

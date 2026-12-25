@@ -15,7 +15,15 @@ wait $unit
 
 if command -v "${PKCS11_TOOL:-pkcs11-tool}" >/dev/null; then
     echo "app default { reader_driver pcsc { provider_library = $B/libfakepcsc.so; } framework pkcs15 { use_file_caching = no; } }" >"$B/opensc.conf"
-    OPENSC_CONF="$B/opensc.conf" GIGA_HSM_STATE="$B/state.bin" PIN=123456 test/pkcs11_check.sh
+    export OPENSC_CONF="$B/opensc.conf" GIGA_HSM_STATE="$B/state.bin"
+    PIN=123456 test/pkcs11_check.sh
+    head -c 32 /dev/urandom >"$B/digest"
+    if GIGA_HSM_DENY=1 "${PKCS11_TOOL:-pkcs11-tool}" --module "${MODULE:-opensc-pkcs11.so}" -l -p 123456 \
+        -s -m ECDSA --id 01 -i "$B/digest" -o "$B/sig" >/dev/null 2>&1; then
+        echo "FAILED: signed although the user denied it"
+        exit 1
+    fi
+    echo "denied signature is refused: ok"
 else
     echo "pkcs11-tool not found: skipped the OpenSC test"
 fi

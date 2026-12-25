@@ -22,7 +22,8 @@ static int checks, failures;
 struct Rig {
     HostCrypto crypto;
     MemStore store;
-    hsm::PivCard card{crypto, store};
+    HostApprover approver;
+    hsm::PivCard card{crypto, store, approver};
     hsm::CcidReader reader{card};
 
     Bytes ccid(uint8_t type, const Bytes &data = {}, uint8_t slot = 0) {
@@ -177,6 +178,43 @@ static void testEcdh() {
     CHECK(r.apdu(cmd) == 0x6A80);
 }
 
+static void testApproval() {
+    Rig r;
+    r.start();
+    uint8_t priv[32], pub[65];
+    r.crypto.generateKey(priv, pub);
+    const Bytes ecdh = cat({0, 0x87, 0x11, 0x9D, 71, 0x7C, 69, 0x82, 0, 0x85, 65}, Bytes(pub, pub + 65));
+    const Bytes digest(32, 0x5A);
+    const Bytes ops[] = {signCmd(0x9A, digest), signCmd(0x9C, digest), ecdh};
+
+    // Never ask the user about something that would be refused anyway.
+    for (auto &op : ops) CHECK(r.apdu(op) == 0x6982);
+    CHECK(r.apdu(verify("123456")) == 0x9000);
+    CHECK(r.apdu(signCmd(0x9A, Bytes(33, 1))) == 0x6A80);
+    CHECK(r.approver.calls == 0);
+
+    for (int i = 0; i < 3; i++) {
+        CHECK(r.apdu(verify("123456")) == 0x9000);
+        r.approver.allow = false;
+        r.approver.calls = 0;
+        Bytes o;
+        CHECK(r.apdu(ops[i], &o) == 0x6985 && o.empty());
+        CHECK(r.approver.calls == 1);
+        CHECK(r.approver.last.keyId == i + 1 && r.approver.last.isKeyAgreement == (i == 2));
+        CHECK(r.approver.last.dataLen == (i == 2 ? 65u : 32u));
+        r.approver.allow = true;
+        CHECK(r.apdu(verify("123456")) == 0x9000);
+        CHECK(r.apdu(ops[i], &o) == 0x9000 && !o.empty());
+        CHECK(r.approver.calls == 2);
+    }
+    // One approval covers one operation, and refusing one uses up 9C's PIN entry.
+    CHECK(r.apdu(ops[0]) == 0x9000 && r.approver.calls == 3);
+    CHECK(r.apdu(verify("123456")) == 0x9000);
+    r.approver.allow = false;
+    CHECK(r.apdu(ops[1]) == 0x6985);
+    CHECK(r.apdu(ops[1]) == 0x6982);
+}
+
 static void testPins() {
     Rig r;
     r.start();
@@ -201,7 +239,7 @@ static void testPins() {
 
     for (int i = 0; i < 3; i++) r.apdu(verify("000000"));
     CHECK(r.apdu(verify("654321")) == 0x6983);
-    hsm::PivCard rebooted(r.crypto, r.store);
+    hsm::PivCard rebooted(r.crypto, r.store, r.approver);
     CHECK(rebooted.begin());
     uint8_t out[hsm::PivCard::kMaxResponse];
     Bytes v = verify("654321");
@@ -252,6 +290,7 @@ int main() {
     testSelectAndCerts();
     testSigning();
     testEcdh();
+    testApproval();
     testPins();
     testMalformed();
     printf("%d checks, %d failures\n", checks, failures);
