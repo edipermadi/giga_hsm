@@ -22,7 +22,7 @@ const lv_color_t kRed = LV_COLOR_MAKE(0xB3, 0x36, 0x36);
 const lv_color_t kWarning = LV_COLOR_MAKE(0xFF, 0x8A, 0x80);
 
 lv_obj_t *idleScreen, *idleName, *idleStatus;
-lv_obj_t *promptScreen, *promptTitle, *promptKey, *promptData, *promptBar, *promptTime;
+lv_obj_t *promptScreen, *promptTitle, *promptKey, *promptData, *promptNote, *promptBar, *promptTime;
 lv_obj_t *resultScreen, *resultText;
 lv_timer_t *resultTimer;
 Answer currentAnswer = Answer::None;
@@ -82,6 +82,7 @@ void create() {
     promptTitle = makeLabel(promptScreen, &lv_font_montserrat_28, kText, 90);
     promptKey = makeLabel(promptScreen, &lv_font_montserrat_18, kText, 160);
     promptData = makeLabel(promptScreen, &lv_font_montserrat_18, kMuted, 250);
+    promptNote = makeLabel(promptScreen, &lv_font_montserrat_18, kWarning, 350);
     promptBar = lv_bar_create(promptScreen);
     lv_obj_set_size(promptBar, 420, 10);
     lv_obj_align(promptBar, LV_ALIGN_TOP_MID, 0, 480);
@@ -106,22 +107,36 @@ void showIdle(const char *tokenName, const char *status, bool ok) {
 }
 
 void showPrompt(const hsm::ApprovalRequest &r, uint32_t timeoutMs) {
-    lv_label_set_text(promptTitle, r.action == hsm::ApprovalRequest::Sign           ? "Sign with key?"
-                                   : r.action == hsm::ApprovalRequest::KeyAgreement ? "Use key for ECDH?"
-                                                                                    : "Decrypt or sign with key?");
-    lv_label_set_text_fmt(promptKey, "Key %02u: %s", (unsigned)r.keyId, r.keyName);
+    using R = hsm::ApprovalRequest;
+    const char *title = "", *data = "SHA-256 of data";
+    switch (r.action) {
+        case R::Sign: title = "Sign with key?", data = "Digest"; break;
+        case R::KeyAgreement: title = "Use key for ECDH?", data = "Peer public key"; break;
+        case R::RsaRaw: title = "Decrypt or sign with key?", data = "Input"; break;
+        case R::Mac: title = "Use key for a MAC?"; break;
+        case R::Encrypt: title = "Encrypt with key?"; break;
+        case R::Decrypt: title = "Decrypt with key?"; break;
+        case R::DeleteKey: title = "Delete key?"; break;
+    }
+    lv_label_set_text(promptTitle, title);
+    lv_label_set_text_fmt(promptKey, "%s %02u: %s", r.secretKey ? "Secret key" : "Key",
+                          (unsigned)r.keyId, r.keyName);
+    lv_label_set_text(promptNote, r.action == R::DeleteKey ? "This cannot be undone."
+                                  : r.wholeSession ? "Approving allows every use of this key\nuntil the PC logs out."
+                                                   : "");
 
     // The first 8 bytes, enough to compare with what the PC shows. Skip the
     // fixed 04 prefix of a public key.
-    const bool peer = r.action == hsm::ApprovalRequest::KeyAgreement;
-    const size_t skip = peer ? 1 : 0;
+    const size_t skip = r.action == R::KeyAgreement ? 1 : 0;
     char hex[8 * 3 + 1] = "";
     for (size_t i = 0; i < 8 && i + skip < r.dataLen; i++) {
         snprintf(hex + i * 3, 4, "%02X ", r.data[i + skip]);
     }
-    lv_label_set_text_fmt(promptData, "%s starts with\n%s",
-                          peer ? "Peer public key"
-                          : r.action == hsm::ApprovalRequest::Sign ? "Digest" : "Input", hex);
+    if (r.dataLen) {
+        lv_label_set_text_fmt(promptData, "%s starts with\n%s", data, hex);
+    } else {
+        lv_label_set_text(promptData, "");
+    }
 
     lv_bar_set_range(promptBar, 0, (int32_t)timeoutMs);
     setTimeLeft(timeoutMs);

@@ -5,13 +5,20 @@ set -eu
 cd "$(dirname "$0")/.."
 B=$(mktemp -d)
 trap 'rm -rf "$B"' EXIT
-SRC="src/piv_card.cpp src/ccid.cpp src/der_cert.cpp"
+SRC="src/piv_card.cpp src/secret_keys.cpp src/ccid.cpp src/der_cert.cpp"
 FLAGS="-std=c++14 -O1 -g -Wall -Wextra"
 g++ $FLAGS -fsanitize=address,undefined -fno-sanitize-recover test/host/test_card.cpp $SRC -lcrypto -o "$B/unit" &
 unit=$!
 g++ $FLAGS -shared -fPIC test/host/fake_pcsc.cpp $SRC -lcrypto -o "$B/libfakepcsc.so"
+host/pkcs11/build.sh "$B/giga-hsm-pkcs11.so" &
+module=$!
+g++ -std=c++17 -O1 -Wall -Wextra test/module_check.cpp -lcrypto -ldl -o "$B/module_check"
+wait $module
 wait $unit
 "$B/unit"
+export GIGA_HSM_PCSC_LIB="$B/libfakepcsc.so"
+GIGA_HSM_STATE="$B/secrets.bin" "$B/module_check" "$B/giga-hsm-pkcs11.so" 123456
+GIGA_HSM_STATE="$B/denied.bin" GIGA_HSM_DENY=1 "$B/module_check" "$B/giga-hsm-pkcs11.so" 123456 deny
 
 if command -v "${PKCS11_TOOL:-pkcs11-tool}" >/dev/null; then
     echo "app default { reader_driver pcsc { provider_library = $B/libfakepcsc.so; } framework pkcs15 { use_file_caching = no; } }" >"$B/opensc.conf"

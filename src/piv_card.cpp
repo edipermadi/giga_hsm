@@ -3,27 +3,11 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "card_util.h"
 #include "der_cert.h"
 
 namespace hsm {
 namespace {
-
-enum : uint16_t {
-    SW_OK = 0x9000,
-    SW_WRONG_LENGTH = 0x6700,
-    SW_CHAINING_UNSUPPORTED = 0x6884,
-    SW_SECURITY_STATUS = 0x6982,
-    SW_BLOCKED = 0x6983,
-    SW_CONDITIONS = 0x6985,
-    SW_WRONG_DATA = 0x6A80,
-    SW_NOT_FOUND = 0x6A82,
-    SW_WRONG_P1P2 = 0x6A86,
-    SW_REF_NOT_FOUND = 0x6A88,
-    SW_INS_UNSUPPORTED = 0x6D00,
-    SW_CLA_UNSUPPORTED = 0x6E00,
-    SW_MEMORY_FAILURE = 0x6581,
-    SW_INTERNAL = 0x6F00,
-};
 
 enum : uint8_t { REF_PIN = 0x80, REF_PUK = 0x81, REF_ADMIN = 0x9B };
 
@@ -54,17 +38,6 @@ const SlotInfo kSlots[] = {
     {0x84, "P-384 key agreement", 0x0F, 7, Algorithm::P384, Use::Ecdh, false, {3, 0x08}},
 };
 constexpr size_t kNumSlots = sizeof(kSlots) / sizeof(kSlots[0]);
-
-void secureZero(void *p, size_t n) {
-    volatile uint8_t *v = static_cast<volatile uint8_t *>(p);
-    while (n--) *v++ = 0;
-}
-
-bool equalConstantTime(const uint8_t *a, const uint8_t *b, size_t n) {
-    uint8_t diff = 0;
-    for (size_t i = 0; i < n; i++) diff |= a[i] ^ b[i];
-    return diff == 0;
-}
 
 // PIV PINs are 6-8 digits, padded to 8 bytes with FF. PUKs are any 8 bytes.
 bool validNewSecret(uint8_t which, const uint8_t s[8]) {
@@ -142,9 +115,10 @@ void describeRsa(const uint8_t in[kRsaLen], ApprovalRequest &request) {
 } // namespace
 
 PivCard::PivCard(Crypto &crypto, Store &store, Approver &approver)
-    : _crypto(crypto), _store(store), _approver(approver), _progress(nullptr), _state(), _extra(),
-      _haveExtra(false), _ready(false), _pinVerified(false),
-      _pinFresh(false), _chainLen(0), _respLen(0), _respPos(0) {}
+    : _crypto(crypto), _store(store), _approver(approver),
+      _secrets(crypto, store, approver), _progress(nullptr), _state(), _extra(),
+      _haveExtra(false), _ready(false), _pinVerified(false), _pinFresh(false),
+      _secretsPin(false), _chainLen(0), _respLen(0), _respPos(0) {}
 
 bool PivCard::begin() {
     reset();
@@ -154,15 +128,20 @@ bool PivCard::begin() {
     _haveExtra = (_store.loadExtra(_extra) &&
                   memcmp(_extra.guid, _state.guid, sizeof(_state.guid)) == 0) ||
                  provisionExtra();
+    _secrets.begin(_state.guid);
     _ready = true; // the original keys work even if the extra ones could not be made
     return true;
 }
 
 void PivCard::reset() {
-    _pinVerified = false;
-    _pinFresh = false;
+    logOut();
     _chainLen = 0;
     _respLen = _respPos = 0;
+}
+
+void PivCard::logOut() {
+    _pinVerified = _pinFresh = _secretsPin = false;
+    _secrets.endSession();
 }
 
 size_t PivCard::atr(uint8_t *out, size_t cap) {
@@ -300,6 +279,10 @@ size_t PivCard::transceive(const uint8_t *apdu, size_t len, uint8_t *out) {
             _chainLen += a.lc;
             sw = SW_OK;
         }
+    } else if (a.cla == 0x80) {
+        _pinFresh = false;
+        _chainLen = 0;
+        sw = secretCommand(a);
     } else if (a.cla != 0x00) {
         _pinFresh = false;
         sw = SW_CLA_UNSUPPORTED;
@@ -345,7 +328,11 @@ uint16_t PivCard::dispatch(const Apdu &a) {
     switch (a.ins) {
         case 0xA4: return select(a);
         case 0xCB: return getData(a);
-        case 0x20: return verify(a);
+        case 0x20: {
+            const uint16_t sw = verify(a, _pinVerified);
+            _pinFresh = a.lc && sw == SW_OK;
+            return sw;
+        }
         case 0x24: return changeReference(a);
         case 0x2C: return resetRetryCounter(a);
         case 0x87: return generalAuthenticate(a, pinJustVerified);
@@ -356,6 +343,24 @@ uint16_t PivCard::dispatch(const Apdu &a) {
         case 0x47: return SW_SECURITY_STATUS;
         default: return SW_INS_UNSUPPORTED;
     }
+}
+
+// The PIN is the same as for PIV, but logging in to one does not open the other:
+// another program may be using it.
+uint16_t PivCard::secretCommand(const Apdu &a) {
+    if (a.ins == 0x20) {
+        const uint16_t sw = verify(a, _secretsPin);
+        if (a.p1 == 0xFF || a.lc) _secrets.endSession();
+        return sw;
+    }
+    size_t len = 0;
+    const uint16_t sw =
+        _secrets.process(a.ins, a.p1, a.p2, a.data, a.lc, _secretsPin, _progress, _resp, &len);
+    if (sw == SW_OK) {
+        _respLen = len;
+        _respPos = 0;
+    }
+    return sw;
 }
 
 uint16_t PivCard::select(const Apdu &a) {
@@ -445,24 +450,30 @@ bool PivCard::hashSecret(uint8_t which, const uint8_t secret[8], uint8_t out[32]
 }
 
 // The attempt is recorded in flash before the comparison, so cutting the power
-// after a wrong guess does not give the attempt back.
+// after a wrong guess does not give the attempt back. A failed PIN check ends
+// every login.
 uint16_t PivCard::checkSecret(uint8_t which, const uint8_t secret[8]) {
     uint8_t &retries = which == REF_PIN ? _state.pinRetries : _state.pukRetries;
     const uint8_t *expected = which == REF_PIN ? _state.pinHash : _state.pukHash;
-    if (which == REF_PIN) _pinVerified = false;
-    if (retries == 0) return SW_BLOCKED;
-
-    retries--;
-    if (!_store.save(_state)) return SW_MEMORY_FAILURE;
-
+    uint16_t sw = SW_OK;
     uint8_t actual[32];
-    if (!hashSecret(which, secret, actual)) return SW_INTERNAL;
-    if (!equalConstantTime(actual, expected, sizeof(actual))) {
-        return retries ? (0x63C0 | retries) : (uint16_t)SW_BLOCKED;
+    if (retries == 0) {
+        sw = SW_BLOCKED;
+    } else {
+        retries--;
+        if (!_store.save(_state)) {
+            sw = SW_MEMORY_FAILURE;
+        } else if (!hashSecret(which, secret, actual)) {
+            sw = SW_INTERNAL;
+        } else if (!equalConstantTime(actual, expected, sizeof(actual))) {
+            sw = retries ? (0x63C0 | retries) : (uint16_t)SW_BLOCKED;
+        } else {
+            retries = kMaxRetries;
+            if (!_store.save(_state)) sw = SW_MEMORY_FAILURE;
+        }
     }
-
-    retries = kMaxRetries;
-    return _store.save(_state) ? SW_OK : SW_MEMORY_FAILURE;
+    if (sw != SW_OK && which == REF_PIN) logOut();
+    return sw;
 }
 
 uint16_t PivCard::storeSecret(uint8_t which, const uint8_t secret[8]) {
@@ -473,21 +484,21 @@ uint16_t PivCard::storeSecret(uint8_t which, const uint8_t secret[8]) {
     return _store.save(_state) ? SW_OK : SW_MEMORY_FAILURE;
 }
 
-uint16_t PivCard::verify(const Apdu &a) {
+uint16_t PivCard::verify(const Apdu &a, bool &loggedIn) {
     if (a.p2 != REF_PIN) return SW_REF_NOT_FOUND;
     if (a.p1 == 0xFF) { // log out
         if (a.lc) return SW_WRONG_DATA;
-        _pinVerified = false;
+        loggedIn = false;
         return SW_OK;
     }
     if (a.p1 != 0x00) return SW_WRONG_P1P2;
     if (a.lc == 0) { // status query
-        if (_pinVerified) return SW_OK;
+        if (loggedIn) return SW_OK;
         return _state.pinRetries ? (0x63C0 | _state.pinRetries) : (uint16_t)SW_BLOCKED;
     }
     if (a.lc != 8) return SW_WRONG_DATA;
     const uint16_t sw = checkSecret(REF_PIN, a.data);
-    _pinVerified = _pinFresh = (sw == SW_OK);
+    loggedIn = sw == SW_OK;
     return sw;
 }
 
@@ -495,6 +506,7 @@ uint16_t PivCard::changeReference(const Apdu &a) {
     if (a.p1 != 0x00) return SW_WRONG_P1P2;
     if (a.p2 != REF_PIN && a.p2 != REF_PUK) return SW_REF_NOT_FOUND;
     if (a.lc != 16 || !validNewSecret(a.p2, a.data + 8)) return SW_WRONG_DATA;
+    if (a.p2 == REF_PIN) logOut();
     uint16_t sw = checkSecret(a.p2, a.data);
     if (sw == SW_OK) sw = storeSecret(a.p2, a.data + 8);
     if (a.p2 == REF_PIN) _pinVerified = (sw == SW_OK);
@@ -505,7 +517,7 @@ uint16_t PivCard::resetRetryCounter(const Apdu &a) {
     if (a.p1 != 0x00) return SW_WRONG_P1P2;
     if (a.p2 != REF_PIN) return SW_REF_NOT_FOUND;
     if (a.lc != 16 || !validNewSecret(REF_PIN, a.data + 8)) return SW_WRONG_DATA;
-    _pinVerified = false;
+    logOut();
     const uint16_t sw = checkSecret(REF_PUK, a.data);
     return sw == SW_OK ? storeSecret(REF_PIN, a.data + 8) : sw;
 }
@@ -546,7 +558,7 @@ uint16_t PivCard::generalAuthenticate(const Apdu &a, bool pinJustVerified) {
     if (!_pinVerified || (info.pinAlways && !pinJustVerified)) return SW_SECURITY_STATUS;
 
     const size_t fieldLen = info.alg == Algorithm::P256 ? kPrivLen : kPriv384Len;
-    ApprovalRequest request = {info.keyId, info.name, ApprovalRequest::Sign, input, inputLen};
+    ApprovalRequest request = {info.keyId, info.name, ApprovalRequest::Sign, input, inputLen, false, false};
     switch (info.use) {
         case Use::Sign:
             if (!input || inputLen == 0 || inputLen > fieldLen) return SW_WRONG_DATA;
@@ -598,10 +610,13 @@ uint16_t PivCard::generalAuthenticate(const Apdu &a, bool pinJustVerified) {
 uint16_t PivCard::factoryReset(const Apdu &a) {
     if (a.p1 || a.p2 || a.lc) return SW_WRONG_P1P2;
     if (_state.pinRetries || _state.pukRetries) return SW_CONDITIONS;
-    _pinVerified = false;
+    logOut();
     _haveExtra = false;
-    _ready = _store.wipe() && provision();
-    if (_ready) _haveExtra = provisionExtra();
+    _ready = _store.wipe(_progress) && provision();
+    if (_ready) {
+        _haveExtra = provisionExtra();
+        _secrets.begin(_state.guid);
+    }
     return _ready ? SW_OK : SW_MEMORY_FAILURE;
 }
 

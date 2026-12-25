@@ -1,9 +1,11 @@
 // Virtual smart card implementing the subset of the PIV card application
-// (NIST SP 800-73) that OpenSC's PKCS#11 module needs.
+// (NIST SP 800-73) that OpenSC's PKCS#11 module needs. Also owns the PIN and
+// passes on the commands for AES and HMAC keys.
 #pragma once
 #include <atomic>
 
 #include "hsm_types.h"
+#include "secret_keys.h"
 
 namespace hsm {
 
@@ -15,7 +17,7 @@ public:
 
     PivCard(Crypto &crypto, Store &store, Approver &approver);
 
-    // Called during a factory reset, whose key generation takes several seconds.
+    // Called during a factory reset and flash updates, which take several seconds.
     void setProgress(Progress progress) { _progress = progress; }
 
     // Loads the stored state, creating keys and certificates on first use.
@@ -50,12 +52,14 @@ private:
     Key key(size_t slot) const;
     size_t slotCount() const;
 
+    void logOut();
     bool provision();
     bool provisionExtra();
     uint16_t dispatch(const Apdu &a);
     uint16_t select(const Apdu &a);
     uint16_t getData(const Apdu &a);
-    uint16_t verify(const Apdu &a);
+    uint16_t verify(const Apdu &a, bool &loggedIn);
+    uint16_t secretCommand(const Apdu &a);
     uint16_t changeReference(const Apdu &a);
     uint16_t resetRetryCounter(const Apdu &a);
     uint16_t generalAuthenticate(const Apdu &a, bool pinJustVerified);
@@ -70,6 +74,7 @@ private:
     Crypto &_crypto;
     Store &_store;
     Approver &_approver;
+    SecretKeys _secrets;
     Progress _progress;
     CardState _state;
     ExtraKeys _extra;
@@ -77,6 +82,7 @@ private:
     std::atomic<bool> _ready; // begin() may run in another thread than process()
     bool _pinVerified;
     bool _pinFresh; // the previous command was a successful VERIFY
+    bool _secretsPin; // logged in for the AES and HMAC keys
     uint8_t _chain[300]; // data of a command sent in several parts
     size_t _chainLen;
     uint8_t _chainHeader[3];

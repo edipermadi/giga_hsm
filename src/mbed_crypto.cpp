@@ -10,6 +10,8 @@
 #include "mbedtls/ecdh.h"
 #include "mbedtls/ecdsa.h"
 #include "mbedtls/ecp.h"
+#include "mbedtls/gcm.h"
+#include "mbedtls/md.h"
 #include "mbedtls/rsa.h"
 #include "mbedtls/sha256.h"
 #include "rsa_keygen.h"
@@ -52,6 +54,16 @@ struct Point {
     mbedtls_ecp_point p;
     Point() { mbedtls_ecp_point_init(&p); }
     ~Point() { mbedtls_ecp_point_free(&p); }
+};
+
+struct Gcm {
+    mbedtls_gcm_context c;
+    int err;
+    Gcm(const uint8_t *key, size_t len) {
+        mbedtls_gcm_init(&c);
+        err = mbedtls_gcm_setkey(&c, MBEDTLS_CIPHER_ID_AES, key, (unsigned)len * 8);
+    }
+    ~Gcm() { mbedtls_gcm_free(&c); }
 };
 
 } // namespace
@@ -141,5 +153,26 @@ bool MbedCrypto::rsaPrivate(const uint8_t primes[hsm::kRsaLen], const uint8_t mo
                     mbedtls_rsa_private(&rsa, mbedtls_ctr_drbg_random, &drbg, in, out) == 0;
     mbedtls_rsa_free(&rsa);
     return ok;
+}
+
+bool MbedCrypto::hmacSha256(const uint8_t *key, size_t keyLen, const uint8_t *in, size_t len,
+                            uint8_t out[32]) {
+    return mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), key, keyLen, in, len, out) == 0;
+}
+
+bool MbedCrypto::gcmEncrypt(const uint8_t *key, size_t keyLen, const uint8_t *iv, size_t ivLen,
+                            const uint8_t *aad, size_t aadLen, uint8_t *text, size_t len,
+                            uint8_t *tag, size_t tagLen) {
+    Gcm gcm(key, keyLen);
+    return gcm.err == 0 && mbedtls_gcm_crypt_and_tag(&gcm.c, MBEDTLS_GCM_ENCRYPT, len, iv, ivLen, aad,
+                                                     aadLen, text, text, tagLen, tag) == 0;
+}
+
+bool MbedCrypto::gcmDecrypt(const uint8_t *key, size_t keyLen, const uint8_t *iv, size_t ivLen,
+                            const uint8_t *aad, size_t aadLen, uint8_t *text, size_t len,
+                            const uint8_t *tag, size_t tagLen) {
+    Gcm gcm(key, keyLen);
+    return gcm.err == 0 && mbedtls_gcm_auth_decrypt(&gcm.c, len, iv, ivLen, aad, aadLen, tag, tagLen,
+                                                    text, text) == 0;
 }
 #endif

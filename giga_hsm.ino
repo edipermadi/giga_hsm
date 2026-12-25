@@ -28,11 +28,11 @@ void showStatus() {
     displayStale = false;
 }
 
-// Keeps the host waiting while a factory reset creates new keys.
+// Keeps the host waiting during a factory reset or while keys are saved.
 void onProgress() {
     static uint32_t last = 0;
     if (!displayStale) {
-        approver.showIdle("Giga HSM", "creating keys, please wait");
+        approver.showIdle("Giga HSM", "updating keys, please wait");
         displayStale = true;
     }
     approver.poll();

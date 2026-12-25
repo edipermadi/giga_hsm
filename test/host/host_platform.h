@@ -3,6 +3,7 @@
 #include <openssl/ec.h>
 #include <openssl/ecdsa.h>
 #include <openssl/evp.h>
+#include <openssl/hmac.h>
 #include <openssl/obj_mac.h>
 #include <openssl/rand.h>
 #include <openssl/rsa.h>
@@ -83,7 +84,40 @@ public:
         return ok;
     }
 
+    bool hmacSha256(const uint8_t *key, size_t keyLen, const uint8_t *in, size_t len,
+                    uint8_t out[32]) override {
+        return HMAC(EVP_sha256(), key, (int)keyLen, in, len, out, nullptr) != nullptr;
+    }
+    bool gcmEncrypt(const uint8_t *key, size_t keyLen, const uint8_t *iv, size_t ivLen,
+                    const uint8_t *aad, size_t aadLen, uint8_t *text, size_t len, uint8_t *tag,
+                    size_t tagLen) override {
+        return gcm(true, key, keyLen, iv, ivLen, aad, aadLen, text, len, tag, tagLen);
+    }
+    bool gcmDecrypt(const uint8_t *key, size_t keyLen, const uint8_t *iv, size_t ivLen,
+                    const uint8_t *aad, size_t aadLen, uint8_t *text, size_t len,
+                    const uint8_t *tag, size_t tagLen) override {
+        return gcm(false, key, keyLen, iv, ivLen, aad, aadLen, text, len, (uint8_t *)tag, tagLen);
+    }
+
 private:
+    static bool gcm(bool enc, const uint8_t *key, size_t keyLen, const uint8_t *iv, size_t ivLen,
+                    const uint8_t *aad, size_t aadLen, uint8_t *text, size_t len, uint8_t *tag,
+                    size_t tagLen) {
+        const EVP_CIPHER *type = keyLen == 16 ? EVP_aes_128_gcm() : keyLen == 24 ? EVP_aes_192_gcm() : EVP_aes_256_gcm();
+        EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new();
+        int n = 0;
+        uint8_t end[16];
+        bool ok = EVP_CipherInit_ex(c, type, nullptr, nullptr, nullptr, enc) == 1 &&
+                  EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_SET_IVLEN, (int)ivLen, nullptr) == 1 &&
+                  EVP_CipherInit_ex(c, nullptr, nullptr, key, iv, enc) == 1 &&
+                  (aadLen == 0 || EVP_CipherUpdate(c, nullptr, &n, aad, (int)aadLen) == 1) &&
+                  (len == 0 || EVP_CipherUpdate(c, text, &n, text, (int)len) == 1) &&
+                  (enc || EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_SET_TAG, (int)tagLen, tag) == 1) &&
+                  EVP_CipherFinal_ex(c, end, &n) == 1 &&
+                  (!enc || EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_GET_TAG, (int)tagLen, tag) == 1);
+        EVP_CIPHER_CTX_free(c);
+        return ok;
+    }
     static int nid(hsm::Algorithm a) {
         return a == hsm::Algorithm::P256 ? NID_X9_62_prime256v1 : NID_secp384r1;
     }
@@ -130,13 +164,23 @@ public:
         extra = k;
         return extraValid = !failSaves;
     }
-    bool wipe() override {
-        valid = extraValid = false;
+    bool loadSecrets(hsm::SecretTable &k) override {
+        if (secretsValid) k = secrets;
+        return secretsValid;
+    }
+    bool saveSecrets(const hsm::SecretTable &k, hsm::Progress) override {
+        if (failSaves) return false;
+        secrets = k;
+        return secretsValid = true;
+    }
+    bool wipe(hsm::Progress) override {
+        valid = extraValid = secretsValid = false;
         return true;
     }
     hsm::CardState saved;
     hsm::ExtraKeys extra;
-    bool valid = false, extraValid = false, failSaves = false;
+    hsm::SecretTable secrets;
+    bool valid = false, extraValid = false, secretsValid = false, failSaves = false;
     int saves = 0;
 };
 
@@ -147,8 +191,13 @@ public:
     bool save(const hsm::CardState &s) override { return put(_path, &s, sizeof(s)); }
     bool loadExtra(hsm::ExtraKeys &k) override { return get(_path + ".extra", &k, sizeof(k)); }
     bool saveExtra(const hsm::ExtraKeys &k) override { return put(_path + ".extra", &k, sizeof(k)); }
-    bool wipe() override {
+    bool loadSecrets(hsm::SecretTable &k) override { return get(_path + ".secrets", &k, sizeof(k)); }
+    bool saveSecrets(const hsm::SecretTable &k, hsm::Progress) override {
+        return put(_path + ".secrets", &k, sizeof(k));
+    }
+    bool wipe(hsm::Progress) override {
         remove((_path + ".extra").c_str());
+        remove((_path + ".secrets").c_str());
         return remove(_path.c_str()) == 0;
     }
 

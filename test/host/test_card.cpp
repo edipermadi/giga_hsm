@@ -2,6 +2,7 @@
 #include <openssl/x509v3.h>
 #include <stdlib.h>
 
+#include <algorithm>
 #include <vector>
 
 #include "../../src/ccid.h"
@@ -320,6 +321,168 @@ static void testExtraKeys() {
     CHECK(r.card.begin() && memcmp(kept.rsa.primes, r.store.extra.rsa.primes, 256) != 0);
 }
 
+static unsigned secret(Rig &r, uint8_t ins, uint8_t p1, const Bytes &data, Bytes *o = nullptr, uint8_t p2 = 0) {
+    Bytes c = {0x80, ins, p1, p2};
+    if (data.size()) c = cat(cat(c, {(uint8_t)data.size()}), data);
+    return r.apdu(cat(c, {0}), o);
+}
+static Bytes attributes(uint8_t type, uint8_t len, uint8_t flags, const char *label) {
+    return cat({type, len, flags, 1, 0x42, (uint8_t)strlen(label)}, str(label));
+}
+static unsigned compute(Rig &r, uint8_t op, const Bytes &serial, const Bytes &param, const Bytes &input, Bytes *o) {
+    CHECK(secret(r, 0x15, 0, {}) == 0x9000);
+    for (size_t i = 0; i < input.size(); i += 255) {
+        CHECK(secret(r, 0x16, 0, Bytes(input.begin() + i, input.begin() + std::min(i + 255, input.size()))) == 0x9000);
+    }
+    unsigned sw = secret(r, 0x17, op, cat(serial, param), o);
+    if (sw != 0x9000 || op < 3) return sw;
+    size_t len = (*o)[2] << 8 | (*o)[3];
+    o->clear();
+    for (size_t b = 0; b * 256 < len; b++) {
+        Bytes part;
+        CHECK(secret(r, 0x18, (uint8_t)(b >> 8), {}, &part, (uint8_t)b) == 0x9000);
+        *o = cat(*o, part);
+    }
+    CHECK(o->size() == len);
+    return sw;
+}
+
+static void testSecretKeys() {
+    using R = hsm::ApprovalRequest;
+    Rig r;
+    r.start();
+    const Bytes login = cat({0x80, 0x20, 0, 0x80, 8}, pin("123456"));
+    Bytes o, mac, aes, once;
+    CHECK(secret(r, 0x10, 0, {}, &o) == 0x9000 && o == Bytes({1, 16, 0, 0, 0x80, 0}));
+    CHECK(secret(r, 0x19, 0, {}, &o, 40) == 0x9000 && o.size() == 40);
+
+    CHECK(secret(r, 0x1A, 0, {}, &o) == 0x9000 && o == Bytes(r.store.saved.guid, r.store.saved.guid + 8));
+
+    // Logging in to PIV does not open these keys, nor the other way round.
+    CHECK(r.apdu(verify("123456")) == 0x9000);
+    for (uint8_t ins = 0x11; ins <= 0x18; ins++) CHECK(secret(r, ins, 0, {}) == 0x6982);
+    CHECK(r.apdu({0, 0x20, 0xFF, 0x80}) == 0x9000);
+    CHECK(r.apdu(login) == 0x9000);
+    CHECK(r.apdu(signCmd(0x9A, Bytes(32, 1))) == 0x6982);
+
+    const Bytes hmacKey = str("0123456789abcdefghijklmnopqrstuv");
+    CHECK(secret(r, 0x13, 0, cat(attributes(2, 32, 0, "mac\x01"), hmacKey), &mac) == 0x9000 && mac.size() == 4);
+    CHECK(secret(r, 0x12, 0, attributes(1, 32, 0, "aes"), &aes) == 0x9000);
+    CHECK(secret(r, 0x12, 0, attributes(1, 16, 1, "once"), &once) == 0x9000);
+    CHECK(secret(r, 0x11, 0, {}, &o) == 0x9000);
+    CHECK(o == cat(cat(mac, {2, 32, 2, 1, 0x42, 4}), str("mac\x01"))); // never the value
+    CHECK(secret(r, 0x11, 3, {}) == 0x6A88 && secret(r, 0x11, 16, {}) == 0x6A86);
+    CHECK(secret(r, 0x12, 0, attributes(1, 17, 0, "x")) == 0x6A80);
+    CHECK(secret(r, 0x12, 0, attributes(2, 15, 0, "x")) == 0x6A80);
+    CHECK(secret(r, 0x12, 0, attributes(2, 65, 0, "x")) == 0x6A80);
+    CHECK(secret(r, 0x12, 0, attributes(3, 16, 0, "x")) == 0x6A80);
+    CHECK(secret(r, 0x12, 0, attributes(1, 16, 2, "x")) == 0x6A80);
+    CHECK(secret(r, 0x12, 0, cat(attributes(1, 16, 0, "x"), {0})) == 0x6A80);
+    CHECK(secret(r, 0x12, 0, attributes(1, 16, 0, "123456789012345678901234567890123")) == 0x6A80);
+    CHECK(r.approver.calls == 0);
+
+    // HMAC, with a tap every time
+    for (size_t n : {0u, 1u, 255u, 256u, 1000u, 32768u}) {
+        Bytes msg(n, 0x5C), want(32);
+        r.crypto.hmacSha256(hmacKey.data(), 32, msg.data(), n, want.data());
+        CHECK(compute(r, 1, mac, {}, msg, &o) == 0x9000 && o == want);
+        CHECK(compute(r, 2, mac, want, msg, &o) == 0x9000);
+        want[31] ^= 1;
+        CHECK(compute(r, 2, mac, want, msg, &o) == 0x6300);
+    }
+    CHECK(r.approver.calls == 18 && r.approver.last.action == R::Mac && r.approver.last.secretKey);
+    CHECK(r.approver.last.keyId == 1 && !r.approver.last.wholeSession);
+    CHECK(compute(r, 3, mac, {12, 0, 0, 0, 0, 16}, Bytes(20), &o) == 0x6A80); // wrong type of key
+    CHECK(compute(r, 5, mac, {}, {}, &o) == 0x6A86);
+    CHECK(compute(r, 1, {0, 0, 0, 0}, {}, {}, &o) == 0x6A88);
+    CHECK(secret(r, 0x17, 1, mac) == 0x6985); // no input started
+
+    // AES-GCM. The plaintext only comes out when the tag is right.
+    const hsm::SecretKey &ak = r.store.secrets.keys[1];
+    CHECK(ak.valueLen == 32);
+    for (size_t n : {0u, 1u, 16u, 240u, 256u, 5000u, 32768u - 12 - 5 - 16}) {
+        const Bytes head = cat(Bytes(12, 9), str("aad..")), text(n, 0x33), param = {12, 0, 0, 0, 5, 16};
+        Bytes want = cat(text, Bytes(16));
+        r.crypto.gcmEncrypt(ak.value, 32, head.data(), 12, head.data() + 12, 5, want.data(), n, want.data() + n, 16);
+        CHECK(compute(r, 3, aes, param, cat(head, text), &o) == 0x9000 && o == want);
+        CHECK(r.approver.last.action == R::Encrypt);
+        CHECK(compute(r, 4, aes, param, cat(head, want), &o) == 0x9000 && o == text);
+        CHECK(r.approver.last.action == R::Decrypt);
+        want[n / 2] ^= 1;
+        CHECK(compute(r, 4, aes, param, cat(head, want), &o) == 0x6300);
+        CHECK(secret(r, 0x18, 0, {}) == 0x6A86);
+    }
+    CHECK(compute(r, 3, aes, {11, 0, 0, 0, 0, 16}, Bytes(20), &o) == 0x6A80); // short IV
+    CHECK(compute(r, 3, aes, {12, 0, 0, 0, 0, 11}, Bytes(20), &o) == 0x6A80); // short tag
+    CHECK(compute(r, 3, aes, {12, 0, 0, 0, 9, 16}, Bytes(20), &o) == 0x6A80); // AAD past the end
+    CHECK(compute(r, 3, aes, {12, 0xFF, 0xFF, 0xFF, 0xFF, 16}, Bytes(20), &o) == 0x6A80);
+    CHECK(compute(r, 4, aes, {12, 0, 0, 0, 0, 16}, Bytes(20), &o) == 0x6A80); // no room for the tag
+
+    // One tap per PIN session
+    const Bytes param = {12, 0, 0, 0, 0, 16};
+    int calls = r.approver.calls;
+    for (int i = 0; i < 3; i++) CHECK(compute(r, 3, once, param, Bytes(20), &o) == 0x9000);
+    CHECK(r.approver.calls == calls + 1 && r.approver.last.wholeSession);
+    CHECK(r.apdu(login) == 0x9000); // a new session asks again, and a no is not remembered
+    r.approver.allow = false;
+    CHECK(compute(r, 3, once, param, Bytes(20), &o) == 0x6985);
+    CHECK(compute(r, 1, mac, {}, Bytes(5), &o) == 0x6985);
+    CHECK(secret(r, 0x14, 0, once) == 0x6985);
+    r.approver.allow = true;
+    CHECK(compute(r, 3, once, param, Bytes(20), &o) == 0x9000);
+    CHECK(r.approver.calls == calls + 5);
+    CHECK(r.apdu({0x80, 0x20, 0xFF, 0x80}) == 0x9000);
+    CHECK(secret(r, 0x15, 0, {}) == 0x6982);
+    CHECK(r.apdu(login) == 0x9000);
+    CHECK(compute(r, 3, once, param, Bytes(20), &o) == 0x9000 && r.approver.calls == calls + 6);
+
+    // Input is limited, and does not survive a logout
+    CHECK(secret(r, 0x15, 0, {}) == 0x9000);
+    for (int i = 0; i < 128; i++) CHECK(secret(r, 0x16, 0, Bytes(255)) == 0x9000);
+    CHECK(secret(r, 0x16, 0, Bytes(129)) == 0x6700);
+    CHECK(secret(r, 0x16, 0, {1}) == 0x6985);
+    CHECK(secret(r, 0x15, 0, {}) == 0x9000);
+    CHECK(r.apdu(login) == 0x9000);
+    CHECK(secret(r, 0x17, 1, mac) == 0x6985);
+
+    // A wrong PIN ends both logins; both count the same attempts
+    CHECK(r.apdu(verify("123456")) == 0x9000);
+    CHECK(r.apdu(cat({0x80, 0x20, 0, 0x80, 8}, pin("999999"))) == 0x63C2);
+    CHECK(r.apdu({0, 0x20, 0, 0x80}) == 0x63C2);
+    CHECK(secret(r, 0x15, 0, {}) == 0x6982);
+    CHECK(r.apdu(login) == 0x9000);
+
+    // Keys survive a restart; deleted ones are gone and their serial is not reused
+    CHECK(secret(r, 0x14, 0, aes) == 0x9000 && r.approver.last.action == R::DeleteKey);
+    CHECK(compute(r, 3, aes, param, Bytes(20), &o) == 0x6A88);
+    static const hsm::SecretKey empty = {};
+    CHECK(!memcmp(&r.store.secrets.keys[1], &empty, sizeof(empty)));
+    r.start();
+    CHECK(r.apdu(login) == 0x9000);
+    CHECK(secret(r, 0x12, 0, attributes(1, 32, 0, "new"), &o) == 0x9000 && o != aes);
+    CHECK(secret(r, 0x11, 1, {}, &o) == 0x9000 && secret(r, 0x11, 2, {}, &o) == 0x9000);
+    CHECK(Bytes(o.begin(), o.begin() + 4) == once);
+
+    // Failed saves change nothing; the table can fill up
+    r.store.failSaves = true;
+    CHECK(secret(r, 0x12, 0, attributes(1, 32, 0, "f")) == 0x6581 && secret(r, 0x11, 3, {}) == 0x6A88);
+    CHECK(secret(r, 0x14, 0, mac) == 0x6581 && compute(r, 1, mac, {}, {}, &o) == 0x9000);
+    r.store.failSaves = false;
+    for (int i = 3; i < 16; i++) CHECK(secret(r, 0x12, 0, attributes(2, 64, 0, "")) == 0x9000);
+    CHECK(secret(r, 0x12, 0, attributes(2, 64, 0, "")) == 0x6A84);
+
+    // A factory reset removes them, even if it was interrupted halfway
+    const hsm::SecretTable left = r.store.secrets;
+    for (int i = 0; i < 3; i++) r.apdu(verify("999999"));
+    for (int i = 0; i < 3; i++) r.apdu(change(0x24, 0x81, pin("0"), pin("12345678")));
+    CHECK(r.apdu({0, 0xFB, 0, 0}) == 0x9000);
+    CHECK(r.apdu(login) == 0x9000 && secret(r, 0x11, 0, {}) == 0x6A88);
+    r.store.secrets = left;
+    r.store.secretsValid = true;
+    r.start();
+    CHECK(r.apdu(login) == 0x9000 && secret(r, 0x11, 0, {}) == 0x6A88);
+}
+
 static void testPins() {
     Rig r;
     r.start();
@@ -379,10 +542,14 @@ static void testMalformed() {
     rsaPart.resize(205, 0x11);
     Bytes rsaEnd = {0, 0x87, 0x07, 0x83, 66};
     rsaEnd.resize(71, 0x11);
-    const Bytes seeds[] = {rsaPart, rsaEnd, signCmd(0x82, Bytes(48, 1)), signCmd(0x9A, Bytes(32, 1)), signCmd(0x9D, Bytes(32, 1)), verify("123456"),
+    const Bytes newKey = attributes(1, 16, 1, "fuzz");
+    const Bytes seeds[] = {cat({0x80, 0x12, 0, 0, (uint8_t)newKey.size()}, newKey),
+                           {0x80, 0x15, 0, 0}, {0x80, 0x16, 0, 0, 4, 1, 2, 3, 4}, {0x80, 0x11, 0, 0, 0},
+                           {0x80, 0x17, 3, 0, 10, 0, 0, 0, 1, 12, 0, 0, 0, 0, 16}, {0x80, 0x18, 0, 0, 0},
+                           cat({0x80, 0x20, 0, 0x80, 8}, pin("123456")), rsaPart, rsaEnd, signCmd(0x82, Bytes(48, 1)), signCmd(0x9A, Bytes(32, 1)), signCmd(0x9D, Bytes(32, 1)), verify("123456"),
                            {0, 0xCB, 0x3F, 0xFF, 5, 0x5C, 3, 0x5F, 0xC1, 5, 0}, {0, 0xC0, 0, 0, 0}};
     for (int i = 0; i < 100000; i++) {
-        Bytes c = seeds[rand() % 8];
+        Bytes c = seeds[rand() % (sizeof(seeds) / sizeof(seeds[0]))];
         for (int n = rand() % 4; n; n--) c[rand() % c.size()] = (uint8_t)rand();
         if (rand() % 4 == 0) c.resize(rand() % 262);
         Bytes o = r.ccid(0x6F, c);
@@ -401,6 +568,7 @@ int main() {
     testEcdh();
     testApproval();
     testExtraKeys();
+    testSecretKeys();
     testPins();
     testMalformed();
     printf("%d checks, %d failures\n", checks, failures);

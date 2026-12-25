@@ -30,15 +30,18 @@ first start after the upgrade, and keep their old keys and PIN.
 The default PIN is `123456` and the default PUK is `12345678`. **Change both.** Three wrong
 attempts block either one.
 
-Not supported: importing keys or certificates, and generating keys from the PC.
+OpenSC cannot generate or import key pairs on this card.
+
+It can also hold up to 16 AES and HMAC keys, which start out empty and need the project's own
+PKCS#11 module. See [AES and HMAC keys](#aes-and-hmac-keys).
 
 ## Touch approval
 
-Each private-key operation shows the key and the first 8 bytes of the digest (or of the
+Each use of a key shows the key and the first 8 bytes of the digest (or of the
 peer's public key), and waits for **Approve** or **Deny**. Without an answer it is denied
 after 30 seconds. One tap covers one operation. Some programs, `pkcs11-tool` among them,
 repeat a refused request once, so the prompt can come back after you deny it. Without a
-working display the certificates can still be read, but private keys cannot be used.
+working display the certificates can still be read, but keys cannot be used.
 
 RSA decryption and RSA-PSS signatures look the same to the card, so for those the prompt says
 "Decrypt or sign" and shows the start of the raw input instead of a digest.
@@ -70,7 +73,7 @@ Use `build.sh`, not the IDE's build button: it selects the project's own LVGL se
 Use the port shown by `arduino-cli board list`. If the upload cannot find the board,
 double-press RST to start the bootloader. Uploading new firmware keeps the keys.
 
-The keys live in `0x081A0000`-`0x081FFFFF`. Keep the default flash split (2MB M7), because
+The keys live in `0x08160000`-`0x081FFFFF`. Keep the default flash split (2MB M7), because
 an M4 sketch would overwrite them.
 
 ## Use
@@ -85,14 +88,57 @@ an M4 sketch would overwrite them.
 
 Other applications need the path of OpenSC's module, `opensc-pkcs11.so`.
 
-If both the PIN and PUK are blocked, this erases the keys and creates new ones:
+If both the PIN and PUK are blocked, this erases all keys, including AES and HMAC keys, and
+creates new key pairs:
 
     opensc-tool -s 00:A4:04:00:05:A0:00:00:03:08 -s 00:FB:00:00
 
 Sending any character over the serial port prints the firmware's status, how recent prompts
 ended, the uptime, and the firmware fault that caused the last restart, if there was one.
 
+## AES and HMAC keys
+
+OpenSC does not support secret keys on PIV cards, so these have a module of their own. Both
+modules can be used at the same time, with the same PIN, but each has its own login.
+
+    host/pkcs11/build.sh                             # needs only g++
+    p11() { pkcs11-tool --module "$PWD/build/giga-hsm-pkcs11.so" -l "$@"; }
+
+    p11 --keygen --key-type AES:32 --label files --id 01
+    p11 --keygen --key-type GENERIC:32 --label api --id 02
+    p11 --write-object key.bin --type secrkey --key-type GENERIC:32 --label shared --id 03
+    p11 --sign -m SHA256-HMAC --id 02 -i message -o mac
+    p11 --encrypt -m AES-GCM --iv <24 hex digits> --tag-bits-len 128 --id 01 -i plain -o sealed
+    p11 --decrypt -m AES-GCM --iv <the same> --tag-bits-len 128 --id 01 -i sealed -o plain
+    p11 --delete-object --type secrkey --id 02
+
+Supported are HMAC-SHA256 (16 to 64 byte keys) and AES-GCM (16, 24 or 32 byte keys), with up to
+32 KB of input for each operation. **Never use an IV twice with the same AES key**; the board
+does not check this. Keys cannot be read back, so keep a copy of one you import if you need it.
+`pkcs11-tool` prints a warning about `VALUE` when it lists them, which is expected.
+
+### Touch approval for each key
+
+What a key asks for is chosen when it is created and cannot be changed later:
+
+- **Every use** (the default): one tap for each operation.
+- **Once per login**: the first use after a login asks, and the display says that approving
+  allows every use until the PC logs out. `pkcs11-tool` logs in on every run, so this is for
+  programs that stay logged in. Until logout, other programs that use this module can use the
+  key as well.
+
+For the second kind, set `GIGA_HSM_TOUCH=once` when creating the key, or the attribute
+`CKA_GIGA_HSM_TOUCH_ONCE_PER_LOGIN` from `host/pkcs11/giga_hsm_pkcs11.h` in your own code.
+Deleting a key always asks. Creating one needs only the PIN.
+
+The prompt shows the start of the SHA-256 of the data, which you can compare with `sha256sum`.
+A refused request returns `CKR_FUNCTION_REJECTED`.
+
 ## Tests
 
     test/run_host_tests.sh          # no board needed
     PIN=123456 test/pkcs11_check.sh # against the connected board
+
+    # AES and HMAC keys on the board (11 taps)
+    g++ -std=c++17 test/module_check.cpp -lcrypto -ldl -o build/module_check
+    build/module_check build/giga-hsm-pkcs11.so 123456

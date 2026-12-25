@@ -5,7 +5,8 @@ namespace {
 
 constexpr uint32_t kMagic = 0x4D534847; // "GHSM"
 constexpr uint32_t kVersion = 1;
-constexpr uint32_t kExtraMagic = 0x58534847; // "GHSX"
+constexpr uint32_t kExtraMagic = 0x58534847;  // "GHSX"
+constexpr uint32_t kSecretMagic = 0x53534847; // "GHSS"
 
 uint32_t crc32(const void *data, size_t len, uint32_t crc = 0) {
     const uint8_t *p = (const uint8_t *)data;
@@ -123,10 +124,14 @@ bool FlashStore::save(const hsm::CardState &state) {
     return ok;
 }
 
-bool FlashStore::wipe() {
+bool FlashStore::wipe(hsm::Progress progress) {
     _sector = 1;
     _nextSlot = kSlotsPerSector;
-    return _flash.erase(kExtraBase, 3 * kSectorSize) == 0;
+    for (uint32_t addr = kSecretBase; addr < kBase + 2 * kSectorSize; addr += kSectorSize) {
+        if (progress) progress();
+        if (_flash.erase(addr, kSectorSize) != 0) return false;
+    }
+    return true;
 }
 
 bool FlashStore::loadExtra(hsm::ExtraKeys &keys) {
@@ -150,5 +155,63 @@ bool FlashStore::saveExtra(const hsm::ExtraKeys &keys) {
          crc32(&_extra.keys, sizeof(_extra.keys)) == crc;
     memset(_extraRaw, 0, sizeof(_extraRaw));
     return ok;
+}
+
+uint32_t FlashStore::checksum(const SecretRecord &r) {
+    return crc32(&r.keys, sizeof(r.keys), crc32(&r.sequence, sizeof(r.sequence)));
+}
+
+bool FlashStore::readSecrets(uint32_t sector) {
+    return readFlash(_secretRaw, kSecretBase + sector * kSectorSize, kSecretSize) &&
+           _secret.magic == kSecretMagic && _secret.version == kVersion && _secret.crc == checksum(_secret);
+}
+
+// Erases a sector unless the part that is ever used is blank already.
+bool FlashStore::clearSecrets(uint32_t sector) {
+    const uint32_t addr = kSecretBase + sector * kSectorSize;
+    bool blank = readFlash(_secretRaw, addr, kSecretSize);
+    for (size_t i = 0; blank && i < kSecretSize; i++) blank = _secretRaw[i] == 0xFF;
+    memset(_secretRaw, 0, sizeof(_secretRaw));
+    return blank || _flash.erase(addr, kSectorSize) == 0;
+}
+
+bool FlashStore::loadSecrets(hsm::SecretTable &keys) {
+    bool found = false;
+    for (uint32_t sector = 0; sector < 2; sector++) {
+        if (!readSecrets(sector) || (found && _secret.sequence <= _secretSequence)) continue;
+        found = true;
+        _secretSector = sector;
+        _secretSequence = _secret.sequence;
+        keys = _secret.keys;
+    }
+    memset(_secretRaw, 0, sizeof(_secretRaw));
+    // Finish a save that was interrupted before it had erased the old copy.
+    if (found) clearSecrets(1 - _secretSector);
+    return found;
+}
+
+bool FlashStore::saveSecrets(const hsm::SecretTable &keys, hsm::Progress progress) {
+    const uint32_t old = _secretSector, target = 1 - old;
+    if (progress) progress();
+    if (!clearSecrets(target)) return false;
+    if (progress) progress();
+    _secret.magic = kSecretMagic;
+    _secret.version = kVersion;
+    _secret.sequence = _secretSequence + 1;
+    _secret.keys = keys;
+    _secret.crc = checksum(_secret);
+    const uint32_t crc = _secret.crc;
+    const bool ok = _flash.program(_secretRaw, kSecretBase + target * kSectorSize, kSecretSize) == 0 &&
+                    readSecrets(target) && _secret.crc == crc;
+    memset(_secretRaw, 0, sizeof(_secretRaw));
+    if (!ok) {
+        clearSecrets(target); // it must not win over the old copy later
+        return false;
+    }
+    _secretSector = target;
+    _secretSequence++;
+    if (progress) progress();
+    clearSecrets(old); // if this fails, the next start tries again
+    return true;
 }
 #endif

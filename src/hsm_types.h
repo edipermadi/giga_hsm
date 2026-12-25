@@ -62,6 +62,33 @@ struct ExtraKeys {
     RsaSlot rsa;
 };
 
+constexpr size_t kNumSecrets = 16;
+constexpr size_t kMaxSecretLen = 64;
+constexpr size_t kMaxIdLen = 16;
+constexpr size_t kMaxLabelLen = 32;
+
+struct SecretKey {
+    enum Type : uint8_t { Aes = 1, Hmac = 2 };
+    enum Flags : uint8_t { TouchOncePerSession = 1, Imported = 2 };
+    uint32_t serial; // never reused; 0 for an empty slot
+    uint8_t type;
+    uint8_t valueLen;
+    uint8_t flags;
+    uint8_t idLen;
+    uint8_t id[kMaxIdLen];
+    uint8_t label[kMaxLabelLen];
+    uint8_t labelLen;
+    uint8_t reserved[3];
+    uint8_t value[kMaxSecretLen];
+};
+
+// The AES and HMAC keys. Rewritten whenever one is created or deleted.
+struct SecretTable {
+    uint8_t guid[16]; // of the CardState these belong to
+    uint32_t lastSerial;
+    SecretKey keys[kNumSecrets];
+};
+
 // Called often during slow operations, to keep USB and the display alive.
 typedef void (*Progress)();
 
@@ -85,20 +112,35 @@ public:
     // Raw private operation, without padding.
     virtual bool rsaPrivate(const uint8_t primes[kRsaLen], const uint8_t modulus[kRsaLen],
                             const uint8_t in[kRsaLen], uint8_t out[kRsaLen]) = 0;
+
+    virtual bool hmacSha256(const uint8_t *key, size_t keyLen, const uint8_t *in, size_t len,
+                            uint8_t out[32]) = 0;
+    // AES-GCM, in place.
+    virtual bool gcmEncrypt(const uint8_t *key, size_t keyLen, const uint8_t *iv, size_t ivLen,
+                            const uint8_t *aad, size_t aadLen, uint8_t *text, size_t len,
+                            uint8_t *tag, size_t tagLen) = 0;
+    // False when the tag is wrong; `text` is then not the plaintext.
+    virtual bool gcmDecrypt(const uint8_t *key, size_t keyLen, const uint8_t *iv, size_t ivLen,
+                            const uint8_t *aad, size_t aadLen, uint8_t *text, size_t len,
+                            const uint8_t *tag, size_t tagLen) = 0;
 };
 
-// One private-key operation waiting for the user's consent.
+// One use of a key waiting for the user's consent.
 struct ApprovalRequest {
     enum Action {
         Sign,         // data: the digest
         KeyAgreement, // data: the peer's public key
         RsaRaw,       // decryption or an RSA-PSS signature, which look the same; data: the input
+        Mac, Encrypt, Decrypt, // data: SHA-256 of the input
+        DeleteKey,             // no data
     };
-    uint8_t keyId; // PKCS#11 ID
+    uint8_t keyId; // PKCS#11 ID, or the slot number of a secret key
     const char *keyName;
     Action action;
     const uint8_t *data;
     size_t dataLen;
+    bool secretKey;    // AES or HMAC
+    bool wholeSession; // a yes also covers later uses, until the PIN session ends
 };
 
 class Approver {
@@ -115,7 +157,10 @@ public:
     virtual bool save(const CardState &state) = 0;
     virtual bool loadExtra(ExtraKeys &keys) = 0;
     virtual bool saveExtra(const ExtraKeys &keys) = 0;
-    virtual bool wipe() = 0; // destroy every stored copy of both
+    virtual bool loadSecrets(SecretTable &keys) = 0;
+    // Also destroys the previous copy, so that deleted keys are really gone.
+    virtual bool saveSecrets(const SecretTable &keys, Progress progress) = 0;
+    virtual bool wipe(Progress progress) = 0; // destroy every stored copy of everything
 };
 
 } // namespace hsm
